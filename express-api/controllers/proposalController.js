@@ -1,7 +1,32 @@
 const Proposal = require('../models/Proposal');
 const Activity = require('../models/Activity');
+const ReferenceEntry = require('../models/ReferenceEntry');
 const AuditLog = require('../models/AuditLog');
 const Notification = require('../models/Notification');
+
+// Fields that are Dates under the hood even though the wire format carries
+// them as ISO strings - compared and coerced differently from every other
+// (plain string) field. scheduledStart is Activity-only; startDate/endDate
+// are ReferenceEntry-only (date_range entries) - never both on one doc.
+const DATE_FIELDS = new Set(['scheduledStart', 'startDate', 'endDate']);
+const ALLOWED_FIELDS = {
+  Activity: new Set(['scheduledStart', 'venue', 'status']),
+  ReferenceEntry: new Set(['weekday', 'startTime', 'endTime']),
+};
+
+function targetTypeOf(change) {
+  return change.targetModel === 'ReferenceEntry' ? 'ReferenceEntry' : 'Activity';
+}
+
+function currentValue(doc, field) {
+  return DATE_FIELDS.has(field) ? doc[field]?.getTime() : String(doc[field]);
+}
+function expectedValue(change) {
+  return DATE_FIELDS.has(change.field) ? new Date(change.oldValue).getTime() : String(change.oldValue);
+}
+function coercedValue(change) {
+  return DATE_FIELDS.has(change.field) ? new Date(change.newValue) : change.newValue;
+}
 
 async function listProposals(req, res, next) {
   try {
@@ -45,16 +70,28 @@ async function decideProposal(req, res, next) {
     const chosenOption = proposal.options.id(optionId);
     if (!chosenOption) return res.status(400).json({ error: 'optionId does not match any option on this proposal' });
 
-    const activityIds = [...new Set(chosenOption.changes.map((c) => c.activityId.toString()))];
-    const activities = await Activity.find({ _id: { $in: activityIds }, scheduleId: req.schedule._id });
-    const byId = new Map(activities.map((a) => [a._id.toString(), a]));
+    const badField = chosenOption.changes.find((c) => !ALLOWED_FIELDS[targetTypeOf(c)].has(c.field));
+    if (badField) {
+      return res.status(400).json({ error: `Proposal contains a field that can't be changed through approval: ${badField.field}` });
+    }
+
+    // A proposal option's changes can target Activity documents (the normal
+    // chat-driven path) or ReferenceEntry documents (the generated-timetable
+    // adapt path) - sometimes both in the same option. ObjectIds are unique
+    // across collections, so one map by id serves both kinds of document.
+    const isRef = (c) => c.targetModel === 'ReferenceEntry';
+    const activityIds = [...new Set(chosenOption.changes.filter((c) => !isRef(c)).map((c) => c.activityId.toString()))];
+    const refIds = [...new Set(chosenOption.changes.filter(isRef).map((c) => c.activityId.toString()))];
+    const [activities, refEntries] = await Promise.all([
+      activityIds.length ? Activity.find({ _id: { $in: activityIds }, scheduleId: req.schedule._id }) : [],
+      refIds.length ? ReferenceEntry.find({ _id: { $in: refIds }, scheduleId: req.schedule._id }) : [],
+    ]);
+    const byId = new Map([...activities, ...refEntries].map((d) => [d._id.toString(), d]));
 
     const stale = chosenOption.changes.some((c) => {
-      const act = byId.get(c.activityId.toString());
-      if (!act) return true;
-      const current = c.field === 'scheduledStart' ? act.scheduledStart.getTime() : String(act[c.field]);
-      const expected = c.field === 'scheduledStart' ? new Date(c.oldValue).getTime() : String(c.oldValue);
-      return current !== expected;
+      const doc = byId.get(c.activityId.toString());
+      if (!doc) return true;
+      return currentValue(doc, c.field) !== expectedValue(c);
     });
     if (stale) {
       proposal.status = 'expired';
@@ -66,22 +103,22 @@ async function decideProposal(req, res, next) {
 
     // Apply every change to the in-memory documents first, capturing
     // each field's true original value (only on its FIRST touch, so
-    // an activity with two changed fields doesn't lose one on rollback),
+    // a document with two changed fields doesn't lose one on rollback),
     // then validate every touched document before writing anything at all.
     const originalValues = new Map();
     for (const change of chosenOption.changes) {
-      const act = byId.get(change.activityId.toString());
-      if (!originalValues.has(act._id.toString())) originalValues.set(act._id.toString(), {});
-      const orig = originalValues.get(act._id.toString());
-      if (!(change.field in orig)) orig[change.field] = act[change.field];
-      act[change.field] = change.field === 'scheduledStart' ? new Date(change.newValue) : change.newValue;
+      const doc = byId.get(change.activityId.toString());
+      if (!originalValues.has(doc._id.toString())) originalValues.set(doc._id.toString(), {});
+      const orig = originalValues.get(doc._id.toString());
+      if (!(change.field in orig)) orig[change.field] = doc[change.field];
+      doc[change.field] = coercedValue(change);
     }
 
-    for (const act of byId.values()) {
+    for (const doc of byId.values()) {
       try {
-        await act.validate();
+        await doc.validate();
       } catch (validationErr) {
-        return res.status(400).json({ error: `This change isn't valid for ${act.title}: ${validationErr.message}` });
+        return res.status(400).json({ error: `This change isn't valid for ${doc.title}: ${validationErr.message}` });
       }
     }
 
@@ -90,29 +127,37 @@ async function decideProposal(req, res, next) {
     // everything already written gets put back, best-effort.
     const saved = [];
     try {
-      for (const act of byId.values()) {
-        await act.save();
-        saved.push(act._id.toString());
+      for (const doc of byId.values()) {
+        await doc.save();
+        saved.push(doc._id.toString());
       }
     } catch (saveErr) {
       for (const id of saved) {
-        const act = byId.get(id);
+        const doc = byId.get(id);
         const orig = originalValues.get(id) || {};
-        Object.entries(orig).forEach(([field, value]) => { act[field] = value; });
-        await act.save().catch(() => {});
+        Object.entries(orig).forEach(([field, value]) => { doc[field] = value; });
+        await doc.save().catch(() => {});
       }
       return res.status(500).json({ error: 'Could not apply this change completely - nothing was modified. Try again.' });
     }
 
+    // Only Activity documents carry stakeholders - ReferenceEntry
+    // (generated-timetable) targets have none, so this guards rather
+    // than assumes the field exists. This is the crash the old code had.
     const notifyIds = new Set(proposal.requestedBy ? [proposal.requestedBy.toString()] : []);
-    for (const act of byId.values()) {
-      act.stakeholders.forEach((s) => notifyIds.add(s.userId.toString()));
+    for (const doc of byId.values()) {
+      (doc.stakeholders || []).forEach((s) => notifyIds.add(s.userId.toString()));
     }
 
     const before = req.schedule.toObject();
     req.schedule.currentVersion += 1;
+    // Carries forward the accumulated standing constraints from this
+    // revision so the NEXT timetable-adapt request starts from them,
+    // instead of silently forgetting a rule you already approved.
+    if (proposal.timetableConstraints !== undefined) {
+      req.schedule.generationConstraints = proposal.timetableConstraints;
+    }
     await req.schedule.save();
-
     proposal.status = 'approved';
     proposal.decidedBy = req.user._id;
     proposal.decidedOptionId = chosenOption._id;
@@ -128,11 +173,15 @@ async function decideProposal(req, res, next) {
     });
 
     if (notifyIds.size > 0) {
+      const firstChange = chosenOption.changes[0];
       await Notification.insertMany(
         [...notifyIds].map((userId) => ({
           userId,
           scheduleId: req.schedule._id,
-          activityId: chosenOption.changes[0]?.activityId,
+          // Only set when the first change is an Activity - Notification's
+          // activityId is ref:'Activity', so pointing it at a ReferenceEntry
+          // id would silently populate against the wrong collection later.
+          activityId: firstChange && !isRef(firstChange) ? firstChange.activityId : undefined,
           message: `An update was approved: "${proposal.requestText}"`,
           type: 'schedule_change',
         }))

@@ -3,14 +3,22 @@ from langchain_groq import ChatGroq
 from schemas import ScheduleExtraction
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-# Reduced from 4096 - that reservation alone was consuming over half this
-# account's 8000 TPM ceiling on every call, before content was even
-# counted. Chunking below means no single call needs to hold a whole
-# large document's output anyway.
-_extraction_llm = ChatGroq(api_key=GROQ_API_KEY, model="openai/gpt-oss-120b", temperature=0, max_tokens=3000, reasoning_effort="low")
+# Raised from 3000 now that CHUNK_CHAR_SIZE is halved - each chunk's input is
+# roughly half the size it used to be, which frees enough headroom to raise
+# the output budget too without approaching the account's TPM ceiling.
+_extraction_llm = ChatGroq(api_key=GROQ_API_KEY, model="openai/gpt-oss-120b",
+                           temperature=0, max_tokens=3800, reasoning_effort="low")
 
-CHUNK_CHAR_SIZE = 9000  # leaves comfortable margin under the 8000 TPM ceiling once rules+schema+reserved-output are accounted for
-MAX_CHUNKS = 15  # safety valve against a pathological upload, not a realistic ceiling - 80k chars is ~9 chunks
+# Halved from 9000: a dense, pre-cleaned document (like a MARSHAL-format
+# transcription) can describe 30+ entries in under 9000 characters, whose
+# structured JSON output alone can exceed the output-token budget even though
+# the INPUT comfortably fit in one chunk. Input size alone doesn't protect
+# against output-size overflow for an input-dense document - halving the
+# threshold keeps entries-per-call low enough to stay safely under budget.
+# Confirmed against a real 31-entry document that silently lost 11 entries
+# at the old 9000 threshold.
+CHUNK_CHAR_SIZE = 4500
+MAX_CHUNKS = 15  # safety valve against a pathological upload, not a realistic ceiling
 
 _PROMPT_INTRO = (
     "Read this document and extract every distinct, schedulable activity it describes - "
@@ -68,17 +76,23 @@ _RULES = (
 
 
 def _split_into_chunks(text: str, chunk_size: int = CHUNK_CHAR_SIZE) -> list:
-    """Splits on the nearest newline at or before chunk_size, so a chunk
-    boundary doesn't land mid-row. One real, known limitation: if a date
-    heading and the rows it applies to happen to straddle a chunk
-    boundary, that specific relationship can be missed - narrow, and
-    worth knowing rather than hiding."""
+    """Prefers a blank-line boundary (the separator between entries in this
+    project's own MARSHAL Format, and a reasonable proxy for a logical-unit
+    break in most other documents too) over an arbitrary single newline, so a
+    chunk boundary is far less likely to land inside one entry's own fields.
+    Falls back to the nearest single newline, then a hard cut, if no blank
+    line exists before the limit. One real, known limitation: if a date
+    heading and the rows it applies to happen to straddle a chunk boundary
+    even at a blank-line split, that specific relationship can still be
+    missed - narrow, and worth knowing rather than hiding."""
     if len(text) <= chunk_size:
         return [text]
     chunks = []
     remaining = text
     while len(remaining) > chunk_size:
-        cut = remaining.rfind('\n', 0, chunk_size)
+        cut = remaining.rfind('\n\n', 0, chunk_size)
+        if cut <= 0:
+            cut = remaining.rfind('\n', 0, chunk_size)
         if cut <= 0:
             cut = chunk_size
         chunks.append(remaining[:cut])
@@ -120,28 +134,48 @@ def _merge_extractions(results: list) -> ScheduleExtraction:
 
 def extract_from_text(raw_text: str) -> ScheduleExtraction:
     text = raw_text.strip()
+    # This project's own MARSHAL Format marks each entry with a literal
+    # "Entry:" line - counting it gives a precise completeness check for
+    # documents that follow that convention. 0 means either a genuinely
+    # entry-less document, or (the common case for any raw upload) a format
+    # that doesn't use this marker - no completeness claim is made either way.
+    expected_entries = text.count("Entry:")
     chunks = _split_into_chunks(text)
+    chunk_failures = 0
 
     if len(chunks) == 1:
         result = _extract_single_chunk(chunks[0])
         print(f"[schedule_extractor] type={result.detected_schedule_type!r} "
               f"activities={len(result.activities)} references={len(result.reference_entries)}")
-        return result
+    else:
+        print(f"[schedule_extractor] {len(text)} chars - splitting into {len(chunks)} chunks to stay under the account's token limit")
+        results = []
+        for i, chunk in enumerate(chunks):
+            try:
+                results.append(_extract_single_chunk(chunk))
+                print(f"[schedule_extractor] chunk {i + 1}/{len(chunks)}: "
+                      f"activities={len(results[-1].activities)} references={len(results[-1].reference_entries)}")
+            except Exception as error:
+                chunk_failures += 1
+                print(f"[schedule_extractor] chunk {i + 1}/{len(chunks)} failed ({error}) - skipping")
+        if not results:
+            raise RuntimeError("Every chunk failed to extract")
+        result = _merge_extractions(results)
+        print(f"[schedule_extractor] merged {len(results)} chunk(s): "
+              f"activities={len(result.activities)} references={len(result.reference_entries)}")
 
-    print(f"[schedule_extractor] {len(text)} chars - splitting into {len(chunks)} chunks to stay under the account's token limit")
-    results = []
-    for i, chunk in enumerate(chunks):
-        try:
-            results.append(_extract_single_chunk(chunk))
-            print(f"[schedule_extractor] chunk {i + 1}/{len(chunks)}: activities={len(results[-1].activities)} references={len(results[-1].reference_entries)}")
-        except Exception as error:
-            print(f"[schedule_extractor] chunk {i + 1}/{len(chunks)} failed ({error}) - skipping")
-    if not results:
-        raise RuntimeError("Every chunk failed to extract")
-
-    merged = _merge_extractions(results)
-    print(f"[schedule_extractor] merged {len(results)} chunk(s): activities={len(merged.activities)} references={len(merged.reference_entries)}")
-    return merged
+    total = len(result.activities) + len(result.reference_entries)
+    if chunk_failures:
+        result.extraction_warning = (
+            f"{chunk_failures} of {len(chunks)} document section(s) failed to extract and were skipped - "
+            f"this result is very likely missing entries. Check the preview carefully before creating the schedule."
+        )
+    elif expected_entries and total < expected_entries:
+        result.extraction_warning = (
+            f"The source document looks like it describes {expected_entries} entries, but only {total} were "
+            f"extracted - some may be missing. Check the preview carefully before creating the schedule."
+        )
+    return result
 
 
 def extract_from_pdf(pdf_bytes: bytes, filename: str = "document.pdf") -> ScheduleExtraction:

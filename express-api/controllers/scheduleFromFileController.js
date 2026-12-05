@@ -217,6 +217,7 @@ async function previewFromDocument(req, res, next) {
         academicTerm: extraction.academic_term || '',
         location: extraction.location || '',
       };
+      var extractionWarning = extraction.extraction_warning || '';
     }
 
     markDuplicates(rawRows);
@@ -224,7 +225,7 @@ async function previewFromDocument(req, res, next) {
     const referenceEntries = rawReferenceEntries.map((e, i) => validateReferenceEntry(e, i + 1));
     const suggested = inferDateRange(rawRows);
 
-    res.json({ rows: rawRows, referenceEntries, suggested, detectedScheduleType, additionalNotes, orgContext });
+    res.json({ rows: rawRows, referenceEntries, suggested, detectedScheduleType, additionalNotes, orgContext, extractionWarning: extractionWarning || '' });
   } catch (err) {
     next(err);
   }

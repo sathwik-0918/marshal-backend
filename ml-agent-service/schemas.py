@@ -124,6 +124,7 @@ class ScheduleExtraction(BaseModel):
     department: str = ""
     academic_term: str = ""
     location: str = ""
+    extraction_warning: str = Field("", description="Set when extraction is likely incomplete - never silently discarded, surfaced to the preview")
     
 class SessionRequirement(BaseModel):
     subject_name: str
