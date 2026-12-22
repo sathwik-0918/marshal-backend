@@ -62,7 +62,8 @@ Fields:
     unavailable (a venue or person cannot be used during the window)
     move_venue  (move to a named venue)
     move_time   (move to a stated start time)
-    cancel
+    cancel      (remove it entirely - cancel, skip, terminate, drop, scrap, call off, forget about it)
+    swap        (trade two named activities' time and venue with each other)
     replan      (asks generally to replan, reschedule or find alternatives)
     unclear     (only if you truly cannot tell)
 - shift_minutes: minutes, for delay or advance only.
@@ -76,6 +77,12 @@ Examples:
 "Day 1 morning games are delayed 45 minutes" -> operation delay, shift_minutes 45, activity_type_keywords = the game types from the list, window = Day 1 06:00 to 12:00.
 "Day 1 Evening Final is running 20 minutes late" -> operation delay, shift_minutes 20, named_activities Day 1 Evening Final, everything else empty.
 "Move Volleyball Match A to Ground 2" -> operation move_venue, named_activities Volleyball Match A, target_venue Ground 2.
+"Cancel Volleyball Match A" -> operation cancel, named_activities Volleyball Match A.
+"Just skip the Day 2 morning quiz" -> operation cancel, named_activities Day 2 morning quiz.
+"We're not doing the closing ceremony anymore, forget it" -> operation cancel, named_activities closing ceremony.
+"Terminate the networking session" -> operation cancel, named_activities networking session.
+"Swap Volleyball Match A and Match B" -> operation swap, named_activities Volleyball Match A, Match B.
+"Trade the venues and times for the Chess Final and the Debate Final" -> operation swap, named_activities Chess Final, Debate Final.
 """
 
 _QUERY_GUIDE = """Convert this question about a schedule into a structured query.

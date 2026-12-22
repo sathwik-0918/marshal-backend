@@ -5,8 +5,10 @@ const { requireAuthentication, attachUserIfPresent } = require('../middleware/au
 const { loadSchedule, requireReadAccess, requireRole } = require('../middleware/scheduleAccess');
 const scheduleController = require('../controllers/scheduleController');
 const referenceEntryController = require('../controllers/referenceEntryController');
+const changeController = require('../controllers/changeController');
 const scheduleFromFileController = require('../controllers/scheduleFromFileController');
 const generateController = require('../controllers/generateController');
+const generateExamController = require('../controllers/generateExamController');
 const activityRoutes = require('./activityRoutes');
 
 const agentController = require('../controllers/agentController');
@@ -38,11 +40,13 @@ router.post('/generate/preview', requireAuthentication, generateController.previ
 router.post('/generate/confirm', requireAuthentication, generateController.confirmGeneration);
 router.post('/generate/refine', requireAuthentication, generateController.refineGeneration);
 router.post('/generate/explain', requireAuthentication, generateController.explainGeneration);
+router.post('/generate/exam/preview', requireAuthentication, generateExamController.previewExam);
 
 router.use('/:scheduleId', loadSchedule);
 
 router.get('/:scheduleId', attachUserIfPresent, requireReadAccess, scheduleController.getSchedule);
 router.get('/:scheduleId/reference-entries', attachUserIfPresent, requireReadAccess, referenceEntryController.listReferenceEntries);
+router.get('/:scheduleId/changes', attachUserIfPresent, requireReadAccess, changeController.listRecentChanges);
 router.post('/:scheduleId/report-problem', requireAuthentication, requireRole('stakeholder'), agentController.reportProblem);
 router.post('/:scheduleId/knowledge', requireAuthentication, requireRole('manager'), upload.single('file'), knowledgeController.uploadKnowledge);
 router.patch('/:scheduleId', requireAuthentication, requireRole('manager'), scheduleController.updateSchedule);

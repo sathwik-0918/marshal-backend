@@ -1,6 +1,9 @@
 import os
+import re
+import time
 from langchain_groq import ChatGroq
 from schemas import ScheduleExtraction
+from .marshal_parser import parse_marshal_text, _norm_date as normalize_date
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # Raised from 3000 now that CHUNK_CHAR_SIZE is halved - each chunk's input is
@@ -9,16 +12,10 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 _extraction_llm = ChatGroq(api_key=GROQ_API_KEY, model="openai/gpt-oss-120b",
                            temperature=0, max_tokens=3800, reasoning_effort="low")
 
-# Halved from 9000: a dense, pre-cleaned document (like a MARSHAL-format
-# transcription) can describe 30+ entries in under 9000 characters, whose
-# structured JSON output alone can exceed the output-token budget even though
-# the INPUT comfortably fit in one chunk. Input size alone doesn't protect
-# against output-size overflow for an input-dense document - halving the
-# threshold keeps entries-per-call low enough to stay safely under budget.
-# Confirmed against a real 31-entry document that silently lost 11 entries
-# at the old 9000 threshold.
 CHUNK_CHAR_SIZE = 4500
-MAX_CHUNKS = 15  # safety valve against a pathological upload, not a realistic ceiling
+MAX_CHUNKS = 15
+CONTEXT_BUDGET = 900   # chars of shared header/legend text repeated on every chunk after the first
+LEAD_IN_BUDGET = 150   # chars: last line of the previous chunk, in case it was a heading
 
 _PROMPT_INTRO = (
     "Read this document and extract every distinct, schedulable activity it describes - "
@@ -75,18 +72,12 @@ _RULES = (
 )
 
 
-def _split_into_chunks(text: str, chunk_size: int = CHUNK_CHAR_SIZE) -> list:
-    """Prefers a blank-line boundary (the separator between entries in this
-    project's own MARSHAL Format, and a reasonable proxy for a logical-unit
-    break in most other documents too) over an arbitrary single newline, so a
-    chunk boundary is far less likely to land inside one entry's own fields.
-    Falls back to the nearest single newline, then a hard cut, if no blank
-    line exists before the limit. One real, known limitation: if a date
-    heading and the rows it applies to happen to straddle a chunk boundary
-    even at a blank-line split, that specific relationship can still be
-    missed - narrow, and worth knowing rather than hiding."""
+def _split_into_chunks(text: str, chunk_size: int = CHUNK_CHAR_SIZE) -> tuple:
+    """Prefers a blank-line boundary over a single newline, so a boundary rarely
+    lands inside one entry. Returns (chunks, truncated): truncated is True when
+    the document needed more pieces than MAX_CHUNKS allows - a known, certain loss."""
     if len(text) <= chunk_size:
-        return [text]
+        return [text], False
     chunks = []
     remaining = text
     while len(remaining) > chunk_size:
@@ -99,15 +90,104 @@ def _split_into_chunks(text: str, chunk_size: int = CHUNK_CHAR_SIZE) -> list:
         remaining = remaining[cut:].lstrip('\n')
     if remaining:
         chunks.append(remaining)
-    if len(chunks) > MAX_CHUNKS:
+    truncated = len(chunks) > MAX_CHUNKS
+    if truncated:
         print(f"[schedule_extractor] {len(chunks)} chunks exceeds the {MAX_CHUNKS} safety cap, truncating")
         chunks = chunks[:MAX_CHUNKS]
-    return chunks
+    return chunks, truncated
 
 
-def _extract_single_chunk(text: str) -> ScheduleExtraction:
+_LEGEND_TIME_RANGE = re.compile(r"\d{1,2}[:.]\d{2}\s*(?:[AaPp][Mm])?\s*(?:-|\u2013|\u2014|to)\s*\d{1,2}[:.]\d{2}")
+_LEGEND_WORDS = re.compile(r"\b(?:forenoon|afternoon|sessions?|timings?|legend|common to|notes?)\b", re.IGNORECASE)
+_LEGEND_CODES = re.compile(r"\b(?:FN|AN)\b")  # case-sensitive on purpose: "an" is an ordinary word
+_ENTRY_MARKER = re.compile(r"^\s*(?:Entry|Activity|Period):", re.MULTILINE)
+
+
+def _build_context(text: str) -> str:
+    """Collect document headings and legend/timing lines for later chunks."""
+    head = text[:CONTEXT_BUDGET // 2]
+    newline = head.rfind("\n")
+    if newline > 0:
+        head = head[:newline]
+    used = len(head)
+    picked = []
+    for line in text[len(head):].splitlines():
+        s = line.strip()
+        if not s or len(s) > 200:
+            continue
+        if _LEGEND_TIME_RANGE.search(s) or _LEGEND_WORDS.search(s) or _LEGEND_CODES.search(s):
+            if used + len(s) + 1 > CONTEXT_BUDGET:
+                break
+            picked.append(s)
+            used += len(s) + 1
+    return "\n".join([head.strip()] + picked).strip()
+
+
+def _lead_in(previous_chunk: str) -> str:
+    lines = [l.strip() for l in previous_chunk.strip().splitlines() if l.strip()]
+    return lines[-1][:LEAD_IN_BUDGET] if lines else ""
+
+
+def _retry_after_seconds(message: str):
+    if "Request too large" in message:
+        return None
+    if "rate_limit_exceeded" not in message and "429" not in message:
+        return None
+    m = re.search(r"try again in\s+(?:(\d+)m)?([\d.]+)(ms|s)", message)
+    if not m:
+        return 20.0
+    seconds = float(m.group(2)) / (1000 if m.group(3) == "ms" else 1)
+    return int(m.group(1) or 0) * 60 + seconds
+
+
+def _invoke_with_backoff(structured_llm, prompt: str, attempts: int = 4):
+    for attempt in range(attempts):
+        try:
+            return structured_llm.invoke(prompt)
+        except Exception as error:
+            wait = _retry_after_seconds(str(error))
+            if wait is None or attempt == attempts - 1:
+                raise
+            print(f"[schedule_extractor] rate limited, waiting {wait:.0f}s before retry")
+            time.sleep(min(wait + 1, 60))
+
+
+def _extract_single_chunk(text: str, context: str = "", lead_in: str = "") -> ScheduleExtraction:
     structured_llm = _extraction_llm.with_structured_output(ScheduleExtraction, method="json_schema", strict=False)
-    return structured_llm.invoke(_PROMPT_INTRO + _RULES + f"\nDocument:\n{text}")
+    prompt = _PROMPT_INTRO + _RULES
+    if context:
+        prompt += (
+            "\nSHARED CONTEXT - lines from elsewhere in this SAME document (headings, legends, session "
+            "timings). Use it ONLY to interpret codes, dates and headings in the document section below. "
+            "NEVER extract an entry from this context block itself:\n" + context + "\n"
+        )
+    if lead_in:
+        prompt += (
+            "\nThe previous section of the document ended with this line - it may be a heading that also "
+            "applies to the start of this section. Do not extract it as an entry:\n" + lead_in + "\n"
+        )
+    return _invoke_with_backoff(structured_llm, prompt + f"\nDocument:\n{text}")
+
+
+def _dedupe(items: list, key_fn) -> list:
+    seen, unique = set(), []
+    for item in items:
+        key = key_fn(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def _activity_key(a):
+    return (str(a.title).strip().lower(), a.date or "", a.time or "", str(a.venue or "").strip().lower())
+
+
+def _reference_key(r):
+    # metadata is part of the key so section A and section B of the same class stay separate
+    return (str(r.title).strip().lower(), r.entry_type or "", r.weekday or "", r.start_time or "",
+            r.end_time or "", r.start_date or "", r.end_date or "", str(r.venue or "").strip().lower(),
+            tuple(sorted(r.metadata or [])))
 
 
 def _merge_extractions(results: list) -> ScheduleExtraction:
@@ -118,29 +198,65 @@ def _merge_extractions(results: list) -> ScheduleExtraction:
         all_references.extend(r.reference_entries)
         if r.additional_notes:
             all_notes.append(r.additional_notes)
-        # First non-empty wins - org/context info typically only appears
-        # once, near the top of the document, in the first chunk.
         detected_type = detected_type or r.detected_schedule_type
         org_name = org_name or r.org_name
         department = department or r.department
         academic_term = academic_term or r.academic_term
         location = location or r.location
     return ScheduleExtraction(
-        detected_schedule_type=detected_type, activities=all_activities, reference_entries=all_references,
+        detected_schedule_type=detected_type,
+        activities=_dedupe(all_activities, _activity_key),
+        reference_entries=_dedupe(all_references, _reference_key),
         additional_notes="\n".join(all_notes), org_name=org_name, department=department,
         academic_term=academic_term, location=location,
     )
 
 
+_SOURCE_DATE = re.compile(
+    r"\b(\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9},?\s+\d{4})\b"
+)
+
+
+def _reconcile_dates(text: str, result: ScheduleExtraction) -> str:
+    """Source-to-output check that does not trust the LLM: every calendar date in the document
+    should appear in at least one extracted row. Returns a warning, or '' when they agree."""
+    if not (result.activities or any(r.entry_type == "date_range" for r in result.reference_entries)):
+        return ""  # weekly timetables and menus carry no dates to reconcile
+    in_source = set()
+    for raw in _SOURCE_DATE.findall(text):
+        iso = normalize_date(re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", raw))
+        if iso:
+            in_source.add(iso)
+    extracted = {a.date for a in result.activities if a.date}
+    for r in result.reference_entries:
+        extracted.update(d for d in (r.start_date, r.end_date) if d)
+    missing = sorted(in_source - extracted)
+    if not missing:
+        return ""
+    shown = ", ".join(missing[:6]) + (f" and {len(missing) - 6} more" if len(missing) > 6 else "")
+    return (f"These dates appear in the document but in none of the extracted rows: {shown}. "
+            f"Some entries may have been missed (or these may be header/notice dates) - check the preview.")
+
+
 def extract_from_text(raw_text: str) -> ScheduleExtraction:
     text = raw_text.strip()
-    # This project's own MARSHAL Format marks each entry with a literal
-    # "Entry:" line - counting it gives a precise completeness check for
-    # documents that follow that convention. 0 means either a genuinely
-    # entry-less document, or (the common case for any raw upload) a format
-    # that doesn't use this marker - no completeness claim is made either way.
-    expected_entries = text.count("Entry:")
-    chunks = _split_into_chunks(text)
+
+    # 1) MARSHAL-format files are already structured: read them exactly, no LLM.
+    parsed = parse_marshal_text(text)
+    if parsed is not None:
+        print(f"[schedule_extractor] MARSHAL format read directly (no LLM): type={parsed.detected_schedule_type!r} "
+              f"activities={len(parsed.activities)} references={len(parsed.reference_entries)}")
+        return parsed
+
+    # 2) Anything else (raw PDFs, free text) is read by the LLM, chunk by chunk.
+    expected_entries = len(_ENTRY_MARKER.findall(text))
+    context = ""
+    if len(text) <= CHUNK_CHAR_SIZE:
+        chunks, truncated = [text], False
+    else:
+        context = _build_context(text)
+        chunks, truncated = _split_into_chunks(text, CHUNK_CHAR_SIZE - len(context) - LEAD_IN_BUDGET)
     chunk_failures = 0
 
     if len(chunks) == 1:
@@ -148,11 +264,13 @@ def extract_from_text(raw_text: str) -> ScheduleExtraction:
         print(f"[schedule_extractor] type={result.detected_schedule_type!r} "
               f"activities={len(result.activities)} references={len(result.reference_entries)}")
     else:
-        print(f"[schedule_extractor] {len(text)} chars - splitting into {len(chunks)} chunks to stay under the account's token limit")
+        print(f"[schedule_extractor] {len(text)} chars - splitting into {len(chunks)} chunks "
+              f"(shared context: {len(context)} chars)")
         results = []
         for i, chunk in enumerate(chunks):
             try:
-                results.append(_extract_single_chunk(chunk))
+                results.append(_extract_single_chunk(
+                    chunk, context if i > 0 else "", _lead_in(chunks[i - 1]) if i > 0 else ""))
                 print(f"[schedule_extractor] chunk {i + 1}/{len(chunks)}: "
                       f"activities={len(results[-1].activities)} references={len(results[-1].reference_entries)}")
             except Exception as error:
@@ -165,7 +283,12 @@ def extract_from_text(raw_text: str) -> ScheduleExtraction:
               f"activities={len(result.activities)} references={len(result.reference_entries)}")
 
     total = len(result.activities) + len(result.reference_entries)
-    if chunk_failures:
+    if truncated:
+        result.extraction_warning = (
+            f"This document is larger than MARSHAL can fully process in one import ({MAX_CHUNKS}+ sections) - "
+            f"content beyond the first {MAX_CHUNKS} sections was never read. Split the document and import the rest separately."
+        )
+    elif chunk_failures:
         result.extraction_warning = (
             f"{chunk_failures} of {len(chunks)} document section(s) failed to extract and were skipped - "
             f"this result is very likely missing entries. Check the preview carefully before creating the schedule."
@@ -175,6 +298,9 @@ def extract_from_text(raw_text: str) -> ScheduleExtraction:
             f"The source document looks like it describes {expected_entries} entries, but only {total} were "
             f"extracted - some may be missing. Check the preview carefully before creating the schedule."
         )
+    gap = _reconcile_dates(text, result)
+    if gap:
+        result.extraction_warning = f"{result.extraction_warning or ''} {gap}".strip()
     return result
 
 

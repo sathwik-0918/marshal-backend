@@ -5,7 +5,7 @@ from typing import Optional
 from agent.time_utils import parse_datetime, to_utc_z, SCHEDULE_TZ, fmt_local
 from agent import constraints as C
 
-VALID_OPS = {"delay", "advance", "unavailable", "move_venue", "move_time", "cancel", "replan"}
+VALID_OPS = {"delay", "advance", "unavailable", "move_venue", "move_time", "cancel", "swap", "replan"}
 MAX_OPTIONS = 3
 
 
@@ -135,6 +135,9 @@ def missing_info(intent: Intent, affected) -> Optional[str]:
         return "Which venue should they move to?"
     if op == "move_time" and not _parse_hhmm(intent.target_time_of_day):
         return "What time should it start?"
+    if op == "swap" and len(affected) != 2:
+        return ("Swap needs exactly two activities to trade places with each other. "
+                "Name both of them directly.")
     return None
 
 
@@ -237,6 +240,10 @@ def _describe(cand, intent, items):
         return f"Start {n} {noun} at {fmt_local(first, with_date=False)}"
     if strategy == "nearest_free_time":
         return f"Move {n} {noun} to the nearest free time after the requested start, keeping the venue"
+    if strategy == "trade":
+        ids = list(placements.keys())
+        a, b = items[ids[0]], items[ids[1]]
+        return f"Swap {a.title} and {b.title} - each takes the other's time and venue"
     if strategy == "cancel":
         return f"Cancel {n} {noun}"
     return f"Change {n} {noun}"
@@ -297,6 +304,11 @@ def plan_options(intent: Intent, items, affected):
         if has_issue(asis):
             p, u = _place(items, affected, same_venue, 1, blocked, bounds, lambda it: _target_start(it, intent))
             add("nearest_free_time", p, u)
+
+    elif op == "swap":
+        a, b = affected[0], affected[1]
+        trade = {a.id: (b.venue, b.start), b.id: (a.venue, a.start)}
+        add("trade", trade, [])
 
     elif op == "cancel":
         candidates.append({

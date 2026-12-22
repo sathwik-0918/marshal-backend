@@ -4,7 +4,7 @@ load_dotenv()
 import os
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from generation import requirement_extractor, timetable_solver, feedback_extractor
+from generation import requirement_extractor, timetable_solver, feedback_extractor, exam_requirements, exam_solver
 from schemas import AgentRequest, AgentResponse, GenerationSpec
 from agent.graph import run_agent
 from knowledge import store_manager, pdf_utils
@@ -85,6 +85,31 @@ def generate_timetable(payload: dict):
         print(f"[generate_timetable] failed: {error}")
         return {"success": False, "error": "Couldn't generate a timetable from this. Try stating weekly counts and durations more explicitly."}
     return {"success": True, "spec": spec.model_dump(), "extraction_notes": notes, "section_summary": summary, **result}
+
+
+@app.post("/generate/exam")
+def generate_exam(payload: dict):
+    text = payload.get("requirement_text") or ""
+    if not text.strip():
+        return {"success": False, "error": "No requirements provided"}
+    try:
+        options = {
+            "min_gap_days": payload.get("min_gap_days"),
+            "max_per_day": payload.get("max_per_day"),
+            "objective": payload.get("objective") or "compact",
+        }
+        spec, notes = exam_requirements.build_spec(text, options)
+        result = exam_solver.solve(spec)
+        result["notes"] = notes + result.get("notes", [])
+        result["spec"] = spec.model_dump()
+    except exam_requirements.SpecError as error:
+        return {"success": False, "error": str(error)}
+    except Exception as error:
+        print(f"[generate_exam] failed: {error}")
+        return {"success": False, "error": "Couldn't generate an exam timetable from this. Try "
+                                           "stating subjects, the exam window and sessions more explicitly."}
+    return {"success": True, **result}
+
 
 @app.post("/generate/refine")
 def refine_timetable(payload: dict):

@@ -65,7 +65,7 @@ class IntentExtraction(BaseModel):
     activity_type_keywords: list[str] = Field(default_factory=list, description="Types mapped from a generic category word like 'games' or 'classes'")
     time_window_start: Optional[str] = Field(None, description="LOCAL ISO 8601, no timezone letter or offset")
     time_window_end: Optional[str] = Field(None, description="LOCAL ISO 8601, no timezone letter or offset")
-    operation: str = Field("unclear", description="delay | advance | unavailable | move_venue | move_time | cancel | replan | unclear")
+    operation: str = Field("unclear", description="delay | advance | unavailable | move_venue | move_time | cancel | swap | replan | unclear")
     shift_minutes: Optional[int] = Field(None, description="Minutes, for delay or advance only")
     target_venue: Optional[str] = None
     target_time_of_day: Optional[str] = Field(None, description="HH:MM 24-hour")
@@ -163,4 +163,39 @@ class FeedbackConstraint(BaseModel):
 class FeedbackExtraction(BaseModel):
     constraints: list[FeedbackConstraint] = Field(default_factory=list)
     unrecognized: str = Field("", description="Feedback that didn't map to a supported constraint type - never silently dropped")
-    
+
+class ExamSession(BaseModel):
+    label: str
+    start_time: str  # "HH:MM", 24-hour
+    duration_minutes: int = 120
+
+
+DEFAULT_EXAM_SESSIONS = [
+    ExamSession(label="FN", start_time="10:00", duration_minutes=120),
+    ExamSession(label="AN", start_time="14:00", duration_minutes=120),
+]
+
+
+class ExamItem(BaseModel):
+    subject: str
+    groups: list[str] = Field(default_factory=list)
+    duration_minutes: Optional[int] = None
+    fixed_date: Optional[str] = None       # YYYY-MM-DD
+    fixed_session: Optional[str] = None    # must match a session's label
+    not_before: Optional[str] = None       # YYYY-MM-DD
+    not_after: Optional[str] = None        # YYYY-MM-DD
+
+
+class ExamSpec(BaseModel):
+    title: str = "Exam Timetable"
+    start_date: str
+    end_date: Optional[str] = None
+    skip_weekdays: list[str] = Field(default_factory=lambda: ["Sunday"])
+    skip_dates: list[str] = Field(default_factory=list)
+    sessions: list[ExamSession] = Field(default_factory=lambda: list(DEFAULT_EXAM_SESSIONS))
+    exams: list[ExamItem] = Field(default_factory=list)
+    min_gap_days: int = 0
+    max_per_day: int = 1
+    objective: str = "compact"   # "compact" | "spread"
+    org_name: str = ""
+    academic_term: str = ""
