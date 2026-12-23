@@ -240,18 +240,22 @@ def _suggestions(spec):
         if rows:
             latest = date.fromisoformat(max(r["date"] for r in rows))
             label = "the earliest that works" if status == "optimal" else "a date that works"
-            out.append(f"Option: move the end date to {_nice(latest)} ({label}), keeping every other rule.")
+            tag = " (earliest that works)" if status == "optimal" else ""
+            out.append({"label": f"Move end date to {_nice(latest)}{tag}",
+                        "changes": {"end_date": latest.isoformat()}})
     for smaller in range(spec.min_gap_days - 1, -1, -1):
         if works({"min_gap_days": smaller})[1]:
-            out.append(f"Option: allow {smaller} free day(s) between papers - that fits your dates.")
+            out.append({"label": f"Allow {smaller} free day(s) between papers",
+                        "changes": {"min_gap_days": smaller}})
             break
     if spec.min_gap_days == 0 and spec.max_per_day == 1 and works({"max_per_day": 2})[1]:
-        out.append("Option: allow 2 papers per day for a group - that fits your dates.")
+        out.append({"label": "Allow 2 papers per day", "changes": {"max_per_day": 2}})
     return out
 
 
-def _fail(spec, message, diagnostics):
-    return {"feasible": False, "message": message, "diagnostics": diagnostics, "notes": [],
+def _fail(spec, message, diagnostics, suggestions=None):
+    return {"feasible": False, "message": message, "diagnostics": diagnostics,
+            "suggestions": suggestions or [], "notes": [],
             "activities": [], "stats": {}, "verified": False,
             "gap_requested": spec.min_gap_days, "gap_achieved": None}
 
@@ -265,15 +269,16 @@ def solve(spec: ExamSpec) -> dict:
         return _fail(spec, "This can't be built as written.", blocking)
     reasons = _capacity_reasons(spec, days) if spec.end_date else []
     if reasons:
-        return _fail(spec, "This can't be built in the dates you gave.", reasons + _suggestions(spec))
+        return _fail(spec, "This can't be built in the dates you gave.", reasons, _suggestions(spec))
 
     status, rows, problems = _checked(spec, 25)
     if status == "unknown":
         return _fail(spec, "The solver ran out of time. This does NOT mean it's impossible - try again "
                            "or split the exams into two series.", [])
     if status == "infeasible":
+        options = _suggestions(spec)
         return _fail(spec, "No timetable satisfies all of these rules together.",
-                     _suggestions(spec) or ["Relax one rule: the dates, the free days or a pinned paper."])
+                     [] if options else ["Relax one rule: the dates, the free days or a pinned paper."], options)
     if problems:
         return _fail(spec, "The result failed the independent check, so nothing is shown.", problems)
 
@@ -281,7 +286,8 @@ def solve(spec: ExamSpec) -> dict:
     if status == "feasible":
         notes.append("Time limit reached: every rule holds, but this may not be the most compact option.")
     return {
-        "feasible": True, "message": "Exam timetable generated.", "diagnostics": [], "notes": notes,
+        "feasible": True, "message": "Exam timetable generated.", "diagnostics": [], "suggestions": [],
+        "notes": notes,
         "activities": rows,
         "stats": {"exams_placed": len(spec.exams), "activities_created": len(rows),
                   "days_used": len({r["date"] for r in rows}), "window_days": len(days)},

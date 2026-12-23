@@ -66,6 +66,12 @@ def _norm_date(value) -> str:
     s = _val(value)
     if not s:
         return ""
+    s = re.sub(r"(?i)^(?:mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?\b[.,]?\s*", "", s)
+    s = re.sub(r"(?i)\s*\([a-z]+day\)\s*$", "", s)
+    s = re.sub(r"(?i)(?<=\d)(?:st|nd|rd|th)\b", "", s)
+    s = re.sub(r"(?i)\bsept\b", "Sep", s)
+    s = re.sub(r"(?i)\b(jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\.", r"\1", s)
+    s = re.sub(r"(?i)\bof\s+", "", s).strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         return _ymd(*s.split("-"))
     m = re.fullmatch(r"(\d{4})[/.](\d{1,2})[/.](\d{1,2})", s)
@@ -74,12 +80,14 @@ def _norm_date(value) -> str:
     m = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", s)
     if m:  # day-first (the Indian convention), month-first only if that is impossible
         return _ymd(m.group(3), m.group(2), m.group(1)) or _ymd(m.group(3), m.group(1), m.group(2))
-    for fmt in ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d-%B-%Y", "%d %b, %Y"):
+    for fmt in ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d-%B-%Y",
+                "%d %b, %Y", "%d %B, %Y", "%b %d %Y", "%B %d %Y"):
         try:
             return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
     return ""
+
 
 
 def _clock(token) -> str:
@@ -101,6 +109,43 @@ def _clock(token) -> str:
 def _clock_tokens(value) -> list:
     return [m.group(0) for m in _TIME.finditer(_val(value))]
 
+_RANGE = re.compile(
+    r"(?<![\d:.])(\d{1,2})(?:\s*[:.]\s*(\d{2}))?\s*([ap]\.?m\.?)?\s*(?:-|–|—|\bto\b|\btill\b|\buntil\b)\s*"
+    r"(\d{1,2})(?:\s*[:.]\s*(\d{2}))?\s*([ap]\.?m\.?)?(?![\d:])", re.IGNORECASE)
+
+def _to_clock(hour, minute, suffix) -> str:
+    hour, minute = int(hour), int(minute or 0)
+    if suffix == "pm" and hour < 12:
+        hour += 12
+    if suffix == "am" and hour == 12:
+        hour = 0
+    return f"{hour:02d}:{minute:02d}" if 0 <= hour < 24 and 0 <= minute < 60 else ""
+def _time_range(value):
+    """(start, end). "2:00 - 4:00 PM" means both are PM; "11:00 - 1:00 PM" starts in the morning."""
+    text = _val(value)
+    m = _RANGE.search(text)
+    if m and any(m.group(i) for i in (2, 3, 5, 6)):
+        h1, m1, s1, h2, m2, s2 = m.groups()
+        s1, s2 = ((x or "").lower().replace(".", "") for x in (s1, s2))
+        flip = {"am": "pm", "pm": "am"}
+        start, end = _to_clock(h1, m1, s1), _to_clock(h2, m2, s2)
+        if s2 and not s1 and int(h1) <= 12:
+            start = _to_clock(h1, m1, s2)
+            if start >= end:
+                start = _to_clock(h1, m1, flip[s2])
+        elif s1 and not s2 and int(h2) <= 12:
+            end = _to_clock(h2, m2, s1)
+            if end <= start:
+                end = _to_clock(h2, m2, flip[s1])
+        if start and end:
+            return start, end
+    tokens = _clock_tokens(text)
+    return (_clock(tokens[0]) if tokens else "", _clock(tokens[1]) if len(tokens) > 1 else "")
+def _separate_times(f):
+    s, e = _val(f.get("start_time", "")), _val(f.get("end_time", ""))
+    return _time_range(f"{s} - {e}") if s and e else (_clock(s), _clock(e))
+
+
 
 def _minutes_between(start: str, end: str):
     sh, sm = map(int, start.split(":"))
@@ -113,21 +158,24 @@ def _parse_duration(value):
     s = _val(value).lower()
     if not s:
         return None
-    m = re.search(r"(\d+)\s*h(?:ou)?rs?\s*(?:and\s*)?(\d+)\s*m", s)
+    clock = re.fullmatch(r"(\d{1,2}):([0-5]\d)\s*(?:h|hr|hrs|hours)?", s)
+    if clock:
+        return int(clock.group(1)) * 60 + int(clock.group(2)) or None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)(?![a-z])"
+                  r"(?:\s*(?:and\s+|,\s*)?(\d+)\s*(?:minutes?|mins?|m)(?![a-z])|(?<=h)(\d{2})(?!\d))?", s)
     if m:
-        return int(m.group(1)) * 60 + int(m.group(2))
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\b", s)
-    if m:
-        return int(round(float(m.group(1)) * 60))
+        return int(round(float(m.group(1)) * 60)) + int(m.group(2) or m.group(3) or 0)
     m = re.search(r"(\d+(?:\.\d+)?)", s)
     if m and float(m.group(1)) > 0:
         return int(round(float(m.group(1))))
     return None
 
 
+
 def _norm_weekday(value) -> str:
-    found = {_DAYS[t[:3]] for t in re.findall(r"[a-z]+", _val(value).lower()) if t[:3] in _DAYS}
-    return found.pop() if len(found) == 1 else ""  # "Mon-Fri" is ambiguous: leave blank, never guess
+    found = {_DAYS[t[:3]] for t in _WEEKDAY_WORD.findall(_val(value).lower())}
+    return found.pop() if len(found) == 1 else ""  # "Mon-Fri" is ambiguous: never guess
+
 
 
 def _keep_raw(extras: list, label: str, raw, parsed) -> None:
@@ -212,11 +260,9 @@ def _activity_row(block: dict) -> ExtractedActivityRow:
     if inline:
         date_raw, time_raw = inline.group(1), time_raw or inline.group(2)
     date = _norm_date(date_raw)
-    tokens = _clock_tokens(time_raw)
-    start = _clock(tokens[0]) if tokens else ""
-    end = _clock(tokens[1]) if len(tokens) > 1 else ""
-    start = start or _clock(_val(f.get("start_time", "")))
-    end = end or _clock(_val(f.get("end_time", "")))
+    start, end = _time_range(time_raw)
+    other_start, other_end = _separate_times(f)
+    start, end = start or other_start, end or other_end
     duration = _parse_duration(f.get("duration", ""))
     if duration is None and start and end:
         duration = _minutes_between(start, end)
@@ -236,14 +282,14 @@ def _activity_row(block: dict) -> ExtractedActivityRow:
     )
 
 
+
 def _entry_row(block: dict) -> ExtractedReferenceEntry:
     f, extras = block["fields"], list(block["extras"])
     weekday = _norm_weekday(f.get("weekday", ""))
-    start, end = _clock(_val(f.get("start_time", ""))), _clock(_val(f.get("end_time", "")))
+    start, end = _separate_times(f)
     if not start and f.get("time"):
-        tokens = _clock_tokens(f["time"])
-        start = _clock(tokens[0]) if tokens else ""
-        end = end or (_clock(tokens[1]) if len(tokens) > 1 else "")
+        time_start, time_end = _time_range(f["time"])
+        start, end = time_start, end or time_end
     _keep_raw(extras, "Weekday", f.get("weekday", ""), weekday)
     _keep_raw(extras, "Start time", f.get("start_time", ""), start)
     _keep_raw(extras, "End time", f.get("end_time", ""), end)
@@ -257,12 +303,14 @@ def _entry_row(block: dict) -> ExtractedReferenceEntry:
     )
 
 
+
 def _period_row(block: dict) -> ExtractedReferenceEntry:
     f, extras = block["fields"], list(block["extras"])
     start = _norm_date(f.get("start_date", "")) or _norm_date(f.get("date", ""))
-    end = _norm_date(f.get("end_date", "")) or start
+    end_raw = _val(f.get("end_date", ""))
+    end = _norm_date(end_raw) if end_raw else start  # only a MISSING end means one day
     _keep_raw(extras, "Start date", f.get("start_date", ""), start)
-    _keep_raw(extras, "End date", f.get("end_date", ""), end)
+    _keep_raw(extras, "End date", end_raw, end)
     extras += _leftovers(block, {"start_date", "end_date", "date", "description", "metadata", "venue"})
     return ExtractedReferenceEntry(
         title=block["title"].strip(), entry_type="date_range",
@@ -271,6 +319,7 @@ def _period_row(block: dict) -> ExtractedReferenceEntry:
         venue=_val(f.get("venue", "")),
         metadata=_split(f.get("metadata", ""), r";") + extras,
     )
+
 
 
 def _short(text, limit: int = 48) -> str:
@@ -283,15 +332,21 @@ def _incomplete_records(activities: list, references: list) -> list:
     problems = []
     for a in activities:
         missing = [label for label, value in (("date", a.date), ("time", a.time),
-                                               ("duration", a.duration_minutes)) if not value]
+                                              ("duration", a.duration_minutes)) if not value]
         if missing:
             problems.append(f"'{_short(a.title)}' (missing {', '.join(missing)})")
     for r in references:
         if r.entry_type == "recurring_weekly" and not r.weekday:
             problems.append(f"'{_short(r.title)}' (missing weekday)")
-        elif r.entry_type == "date_range" and not r.start_date:
-            problems.append(f"'{_short(r.title)}' (missing start date)")
+        elif r.entry_type == "date_range":
+            if not r.start_date:
+                problems.append(f"'{_short(r.title)}' (missing start date)")
+            elif not r.end_date:
+                problems.append(f"'{_short(r.title)}' (end date unreadable)")
+            elif r.end_date < r.start_date:
+                problems.append(f"'{_short(r.title)}' (ends before it starts)")
     return problems
+
 
 
 def _infer_type(activities: list, references: list) -> str:
@@ -306,10 +361,12 @@ def _infer_type(activities: list, references: list) -> str:
         exams = sum(1 for b in blobs if "exam" in b)
         if exams and exams >= len(blobs) / 2:
             return "Exam Timetable"
-        if any(re.search(r"match|game|tournament|sport|final|semi", b) for b in blobs):
+        sports = sum(1 for b in blobs if _SPORT_WORDS.search(b))
+        if sports and sports * 3 >= len(blobs):
             return "Sports / Event Schedule"
         return "Event Schedule"
     return "Mixed Schedule"
+
 
 
 def _read_context(lines: list) -> dict:

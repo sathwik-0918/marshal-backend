@@ -65,7 +65,7 @@ _WORDS = {"zero": 0, "a": 1, "an": 1, "one": 1, "single": 1, "two": 2, "three": 
 _N = r"(\d+|zero|one|two|three|four|five|six|seven|single|an|a)"
 _QUAL = r"(?:(?:full|clear|free|calendar|whole|complete)[\s-]+)*"
 _BETWEEN = (r"between\s+(?:(?:any|two|consecutive|successive|the|a|an|each|every|their)\s+)*"
-            r"(?:(?:group|branch|section|class|student)(?:['â€™]s|s['â€™])?\s+)?(?:exams?|papers?|them)\b")
+            r"(?:(?:group|branch|section|class|student)(?:['’]s|s['’])?\s+)?(?:exams?|papers?|them)\b")
 
 
 def _rx(pattern):

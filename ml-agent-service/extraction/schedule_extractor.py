@@ -1,4 +1,5 @@
 import os
+from collections import Counter
 import re
 import time
 from langchain_groq import ChatGroq
@@ -218,25 +219,42 @@ _SOURCE_DATE = re.compile(
 )
 
 
-def _reconcile_dates(text: str, result: ScheduleExtraction) -> str:
-    """Source-to-output check that does not trust the LLM: every calendar date in the document
-    should appear in at least one extracted row. Returns a warning, or '' when they agree."""
+_CODE_ANCHOR = re.compile(r"\b(?:[A-Z]{2,5}-?\d{3,4}[A-Z]?|\d{2}-[A-Z]{2,8})\b")
+
+
+def _check_dates_present(text: str, result: ScheduleExtraction) -> str:
+    """Presence only: every date in the document should be used by some row.
+    It cannot tell whether every entry on that date was read."""
     if not (result.activities or any(r.entry_type == "date_range" for r in result.reference_entries)):
-        return ""  # weekly timetables and menus carry no dates to reconcile
-    in_source = set()
-    for raw in _SOURCE_DATE.findall(text):
-        iso = normalize_date(re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", raw))
-        if iso:
-            in_source.add(iso)
-    extracted = {a.date for a in result.activities if a.date}
+        return ""  # weekly timetables and menus carry no dates to check
+    in_source = {normalize_date(raw) for raw in _SOURCE_DATE.findall(text)} - {""}
+    used = {a.date for a in result.activities if a.date}
     for r in result.reference_entries:
-        extracted.update(d for d in (r.start_date, r.end_date) if d)
-    missing = sorted(in_source - extracted)
+        used.update(d for d in (r.start_date, r.end_date) if d)
+    missing = sorted(in_source - used)
     if not missing:
         return ""
     shown = ", ".join(missing[:6]) + (f" and {len(missing) - 6} more" if len(missing) > 6 else "")
-    return (f"These dates appear in the document but in none of the extracted rows: {shown}. "
-            f"Some entries may have been missed (or these may be header/notice dates) - check the preview.")
+    return (f"Date check: no extracted row uses {shown}. Entries may be missing, or these are "
+            f"notice dates. (This checks dates only, not every entry.)")
+
+
+def _check_code_counts(text: str, result: ScheduleExtraction) -> str:
+    """Subject/branch codes should appear about as often in the rows as in the document."""
+    in_source = Counter(_CODE_ANCHOR.findall(text))
+    if not in_source:
+        return ""
+    parts = [result.additional_notes or ""]
+    for a in result.activities:
+        parts += [a.title, a.venue, a.description, " ".join(a.required_resources or [])]
+    for r in result.reference_entries:
+        parts += [r.title, r.venue, r.description, " ".join(r.metadata or [])]
+    found = Counter(_CODE_ANCHOR.findall("\n".join(p or "" for p in parts)))
+    short = [(code, n, found[code]) for code, n in in_source.items() if n > found[code]]
+    if sum(n - got for _, n, got in short) <= 1:
+        return ""
+    shown = ", ".join(f"{code} (document {n}, rows {got})" for code, n, got in short[:5])
+    return f"Code check: {shown}. Rows may be missing, or the extra ones are headings."
 
 
 def extract_from_text(raw_text: str) -> ScheduleExtraction:
@@ -298,9 +316,9 @@ def extract_from_text(raw_text: str) -> ScheduleExtraction:
             f"The source document looks like it describes {expected_entries} entries, but only {total} were "
             f"extracted - some may be missing. Check the preview carefully before creating the schedule."
         )
-    gap = _reconcile_dates(text, result)
-    if gap:
-        result.extraction_warning = f"{result.extraction_warning or ''} {gap}".strip()
+    for warning in (_check_dates_present(text, result), _check_code_counts(text, result)):
+        if warning:
+            result.extraction_warning = f"{result.extraction_warning or ''} {warning}".strip()
     return result
 
 

@@ -2,10 +2,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import os
+import traceback
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from generation import requirement_extractor, timetable_solver, feedback_extractor, exam_requirements, exam_solver
-from schemas import AgentRequest, AgentResponse, GenerationSpec
+from generation import sports, mess, academic_calendar, project, crt, timeline
+from generation.common import SpecError as GeneratorSpecError
+from generation import requirement_extractor, timetable_solver, feedback_extractor, exam_requirements, exam_solver, exam_summary
+from schemas import AgentRequest, AgentResponse, GenerationSpec, ExamSpec
 from agent.graph import run_agent
 from knowledge import store_manager, pdf_utils
 from extraction import schedule_extractor
@@ -13,102 +16,38 @@ from schemas import AgentRequest, AgentResponse, GenerationSpec, FeedbackConstra
 
 app = FastAPI(title="MARSHAL ML/Agent Service")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[os.getenv("ALLOWED_ORIGIN", "http://localhost:5000")],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_GENERATORS = {
+    "sports": sports, "mess": mess, "academic_calendar": academic_calendar,
+    "project": project, "crt": crt, "cultural": timeline.cultural, "custom": timeline.custom,
+}
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-
-@app.post("/agent/process", response_model=AgentResponse)
-def process_request(payload: AgentRequest):
-    activities = [a.model_dump(by_alias=True) for a in payload.activities]
-    reference_entries = [r.model_dump(by_alias=True) for r in payload.reference_entries]
-    return run_agent(
-        payload.schedule_id, payload.schedule_name, activities, payload.message, reference_entries,
-        timetable_spec=payload.timetable_spec, timetable_constraints=payload.timetable_constraints,
-    )
-
-
-@app.post("/knowledge/ingest")
-async def ingest_knowledge(schedule_id: str = Form(...), file: UploadFile = File(...)):
-    content = await file.read()
-    filename = file.filename or "document"
-
-    if filename.lower().endswith(".pdf"):
-        text = pdf_utils.extract_text(content, filename)
-    else:
-        text = content.decode("utf-8", errors="ignore")
-
-    if not text.strip():
-        return {"success": False, "error": "No extractable text found in this file"}
-
-    chunks_added = store_manager.add_text_document(schedule_id, text, source_name=filename)
-    return {"success": True, "chunksAdded": chunks_added, "filename": filename}
-
-@app.post("/schedule/extract")
-async def extract_schedule(file: UploadFile = File(...)):
-    content = await file.read()
-    filename = file.filename or "document"
-
+@app.post("/generate/structured/{kind}")
+def generate_structured(kind: str, payload: dict):
+    module = _GENERATORS.get(kind)
+    if not module:
+        return {"success": False, "error": "Unknown schedule type"}
     try:
-        if filename.lower().endswith(".pdf"):
-            result = schedule_extractor.extract_from_pdf(content, filename)
+        if payload.get("spec"):
+            changes = {k: v for k, v in (payload.get("changes") or {}).items() if k in module.CHANGEABLE}
+            spec = module.Spec(**{**payload["spec"], **changes})
+            notes = list(payload.get("notes") or [])
+            if changes:
+                notes.append(f"You changed: {', '.join(changes).replace('_', ' ')}.")
         else:
-            text = content.decode("utf-8", errors="ignore")
+            text = payload.get("requirement_text") or ""
             if not text.strip():
-                return {"success": False, "error": "No extractable text found in this file"}
-            result = schedule_extractor.extract_from_text(text)
-    except Exception as error:
-        print(f"[schedule_extract] failed: {error}")
-        return {"success": False, "error": "Couldn't read this document as a schedule. Try a clearer file, or enter activities manually."}
-
-    return {"success": True, "extraction": result.model_dump()}
-
-@app.post("/generate/timetable")
-def generate_timetable(payload: dict):
-    text = payload.get("requirement_text", "")
-    if not text.strip():
-        return {"success": False, "error": "No requirements provided"}
-    try:
-        spec, notes = requirement_extractor.extract_spec(text)
-        result = timetable_solver.generate_options(spec)
-        summary = timetable_solver.section_summary(spec)
-        notes = notes + timetable_solver.fill_notes(summary)
-    except Exception as error:
-        print(f"[generate_timetable] failed: {error}")
-        return {"success": False, "error": "Couldn't generate a timetable from this. Try stating weekly counts and durations more explicitly."}
-    return {"success": True, "spec": spec.model_dump(), "extraction_notes": notes, "section_summary": summary, **result}
-
-
-@app.post("/generate/exam")
-def generate_exam(payload: dict):
-    text = payload.get("requirement_text") or ""
-    if not text.strip():
-        return {"success": False, "error": "No requirements provided"}
-    try:
-        options = {
-            "min_gap_days": payload.get("min_gap_days"),
-            "max_per_day": payload.get("max_per_day"),
-            "objective": payload.get("objective") or "compact",
-        }
-        spec, notes = exam_requirements.build_spec(text, options)
-        result = exam_solver.solve(spec)
-        result["notes"] = notes + result.get("notes", [])
-        result["spec"] = spec.model_dump()
-    except exam_requirements.SpecError as error:
+                return {"success": False, "error": "No requirements provided"}
+            spec, notes = module.build_spec(text)
+        result = module.solve(spec)
+    except GeneratorSpecError as error:
         return {"success": False, "error": str(error)}
-    except Exception as error:
-        print(f"[generate_exam] failed: {error}")
-        return {"success": False, "error": "Couldn't generate an exam timetable from this. Try "
-                                           "stating subjects, the exam window and sessions more explicitly."}
-    return {"success": True, **result}
+    except Exception:
+        traceback.print_exc()
+        return {"success": False, "error": "The planner hit an error. Check the ML service terminal."}
+    return {"success": True, **result, "spec": spec.model_dump(), "spec_notes": notes,
+            "notes": notes + result["notes"]}
+
 
 
 @app.post("/generate/refine")

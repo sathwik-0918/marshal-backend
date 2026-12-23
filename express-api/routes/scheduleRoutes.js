@@ -9,6 +9,7 @@ const changeController = require('../controllers/changeController');
 const scheduleFromFileController = require('../controllers/scheduleFromFileController');
 const generateController = require('../controllers/generateController');
 const generateExamController = require('../controllers/generateExamController');
+const generateStructuredController = require('../controllers/generateStructuredController');
 const activityRoutes = require('./activityRoutes');
 
 const agentController = require('../controllers/agentController');
@@ -41,6 +42,7 @@ router.post('/generate/confirm', requireAuthentication, generateController.confi
 router.post('/generate/refine', requireAuthentication, generateController.refineGeneration);
 router.post('/generate/explain', requireAuthentication, generateController.explainGeneration);
 router.post('/generate/exam/preview', requireAuthentication, generateExamController.previewExam);
+router.post('/generate/structured/:kind/preview', requireAuthentication, generateStructuredController.previewStructured);
 
 router.use('/:scheduleId', loadSchedule);
 
