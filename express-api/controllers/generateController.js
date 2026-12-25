@@ -2,6 +2,7 @@ const Schedule = require('../models/Schedule');
 const ReferenceEntry = require('../models/ReferenceEntry');
 const AuditLog = require('../models/AuditLog');
 const { generateAccessCode } = require('../services/accessCode');
+const readML = require('../utils/readML');
 
 async function previewGeneration(req, res, next) {
   try {
@@ -13,7 +14,7 @@ async function previewGeneration(req, res, next) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requirement_text: requirementText }),
     });
-    const data = await mlRes.json();
+    const data = await readML(mlRes);
     if (!mlRes.ok || !data.success) {
       return res.status(400).json({ error: data.error || 'Could not generate a timetable' });
     }
@@ -73,7 +74,7 @@ async function refineGeneration(req, res, next) {
         objective_mode: objectiveMode || 'balanced', prior_constraints: priorConstraints || [],
       }),
     });
-    const data = await mlRes.json();
+    const data = await readML(mlRes);
     if (!mlRes.ok || !data.success) return res.status(400).json({ error: data.error || 'Could not refine this timetable' });
     res.json(data);
   } catch (err) {
@@ -91,7 +92,7 @@ async function explainGeneration(req, res, next) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ spec, reference_entries: referenceEntries, target_entry: targetEntry, objective_mode: objectiveMode || 'balanced' }),
     });
-    const data = await mlRes.json();
+    const data = await readML(mlRes);
     if (!mlRes.ok || !data.success) return res.status(400).json({ error: data.error || 'Could not explain this placement' });
     res.json(data);
   } catch (err) {

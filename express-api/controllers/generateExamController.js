@@ -1,3 +1,5 @@
+const readML = require('../utils/readML');
+
 async function previewExam(req, res, next) {
   try {
     const { requirementText, minGapDays, objective, spec, notes, changes } = req.body;
@@ -12,7 +14,7 @@ async function previewExam(req, res, next) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    const data = await mlRes.json();
+    const data = await readML(mlRes);
     if (!mlRes.ok || !data.success) {
       return res.status(400).json({ error: data.error || 'Could not generate an exam timetable' });
     }

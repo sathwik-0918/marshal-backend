@@ -181,7 +181,8 @@ def _dedupe(items: list, key_fn) -> list:
 
 
 def _activity_key(a):
-    return (str(a.title).strip().lower(), a.date or "", a.time or "", str(a.venue or "").strip().lower())
+    return (str(a.title).strip().lower(), a.date or "", a.time or "", str(a.venue or "").strip().lower(),
+            str(a.duration_minutes or ""), str(getattr(a, "description", "") or "").strip().lower())
 
 
 def _reference_key(r):
@@ -204,6 +205,8 @@ def _merge_extractions(results: list) -> ScheduleExtraction:
         department = department or r.department
         academic_term = academic_term or r.academic_term
         location = location or r.location
+    kinds = Counter(r.detected_schedule_type for r in results if r.detected_schedule_type)
+    detected_type = kinds.most_common(1)[0][0] if kinds else ""
     return ScheduleExtraction(
         detected_schedule_type=detected_type,
         activities=_dedupe(all_activities, _activity_key),

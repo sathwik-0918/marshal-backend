@@ -1,6 +1,6 @@
 """Independent checks of finished schedules. Imports no solver."""
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 _WEEK = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -54,6 +54,24 @@ def check_sports(spec, matches, placed):
             if any(b[0] < a[1] for a, b in zip(spans, spans[1:])):
                 problems.append(f"Overlap for {name} {key}.")
     problems += [f"{t} plays too often on {d}." for (_, t, d), n in team_day.items() if n > spec.max_per_day]
+    return problems + check_fixtures(spec, matches)
+
+
+def check_fixtures(spec, matches):
+    problems = []
+    for ci, competition in enumerate(spec.competitions):
+        mine = [m for m in matches if m["comp"] == ci]
+        n = len(competition.teams)
+        if "group" in competition.format:
+            continue
+        if "knockout" in competition.format:
+            if len(mine) != n - 1:
+                problems.append(f"{competition.name}: a knockout of {n} needs {n - 1} matches.")
+        else:
+            pairs = Counter(frozenset((m["a"], m["b"])) for m in mine)
+            expected = 2 if "double" in competition.format else 1
+            if len(pairs) != n * (n - 1) // 2 or set(pairs.values()) != {expected}:
+                problems.append(f"{competition.name}: a pairing is missing or repeated.")
     return problems
 
 

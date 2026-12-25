@@ -210,6 +210,10 @@ def _run(model, seconds, workers):
 
 
 def solve(spec):
+    for m in spec.meals:
+        fixed = {d.casefold() for d in m.always}
+        m.rotating = list({d.casefold(): d for d in m.rotating if d.casefold() not in fixed}.values())
+        m.per_day = min(m.per_day, len(m.rotating))
     understood = [["Days", ", ".join(spec.days)]]
     for m in spec.meals:
         text = f"{m.per_day} of {len(m.rotating)} rotating"

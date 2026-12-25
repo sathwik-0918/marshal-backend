@@ -18,6 +18,9 @@ _MARKERS = {"activity": "activity", "entry": "entry", "period": "period"}
 _UNKNOWN = {"undefined", "n/a", "na", "none", "unknown", "tbd", "tba", "-", "--", "—"}
 _DAYS = {"mon": "Monday", "tue": "Tuesday", "wed": "Wednesday", "thu": "Thursday",
          "fri": "Friday", "sat": "Saturday", "sun": "Sunday"}
+_WEEKDAY_WORD = re.compile(
+    r"\b(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:s|nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?"
+    r"|sat(?:urday)?|sun(?:day)?)s?\b")
 _FIELD_ALIASES = {
     "type": "type", "activitytype": "type", "category": "type",
     "date": "date", "time": "time", "starttime": "start_time", "endtime": "end_time",
@@ -361,6 +364,11 @@ def _infer_type(activities: list, references: list) -> str:
         exams = sum(1 for b in blobs if "exam" in b)
         if exams and exams >= len(blobs) / 2:
             return "Exam Timetable"
+        for kind, words in (("CRT / Training Program", r"crt|aptitude|soft skills|placement training"),
+                            ("Project / Work Schedule", r"milestone|task|sprint|deliverable"),
+                            ("Cultural / College Events", r"dance|music|drama|skit|singing|cultural|inauguration")):
+            if sum(bool(re.search(rf"\b(?:{words})\b", b)) for b in blobs) * 2 >= len(blobs):
+                return kind
         sports = sum(1 for b in blobs if _SPORT_WORDS.search(b))
         if sports and sports * 3 >= len(blobs):
             return "Sports / Event Schedule"

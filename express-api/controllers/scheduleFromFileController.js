@@ -34,8 +34,9 @@ async function previewFromFile(req, res, next) {
 }
 
 async function confirmFromFile(req, res, next) {
+  let created = null;
   try {
-    const { name, description, category, visibility, startDate, endDate, location, rows, referenceEntries, additionalNotes, detectedScheduleType, orgContext } = req.body;
+    const { name, description, category, visibility, startDate, endDate, location, rows, referenceEntries, additionalNotes, detectedScheduleType, orgContext, plannerSpec } = req.body;
     if (!name) return res.status(400).json({ error: 'name is required' });
     const hasRows = Array.isArray(rows) && rows.length > 0;
     const hasRefs = Array.isArray(referenceEntries) && referenceEntries.length > 0;
@@ -49,10 +50,12 @@ async function confirmFromFile(req, res, next) {
       startDate, endDate, location,
       sourceDocumentType: detectedScheduleType || undefined,
       sourceContext: orgContext || undefined,
+      plannerSpec: plannerSpec || undefined,
       ownerId: req.user._id,
       members: [{ userId: req.user._id, role: 'owner' }],
       accessCode: visibility !== 'public' ? generateAccessCode() : undefined,
     });
+    created = schedule;
 
     const summary = { activitiesCreated: 0, stakeholdersLinked: 0, pendingInvitesCreated: 0, referenceEntriesCreated: 0, rowErrors: [] };
 
@@ -90,7 +93,14 @@ async function confirmFromFile(req, res, next) {
 
     // Skip/coerce malformed entries defensively rather than crash the whole import.
     for (const entry of (referenceEntries || [])) {
-      if (!entry.title || !['recurring_weekly', 'date_range'].includes(entry.entry_type)) continue;
+      const from = parseDateSafe(entry.start_date);
+      const to = parseDateSafe(entry.end_date);
+      const problem = !entry.title ? 'no title'
+        : !['recurring_weekly', 'date_range'].includes(entry.entry_type) ? 'unknown entry type'
+        : entry.entry_type === 'recurring_weekly' && !entry.weekday ? 'no weekday'
+        : entry.entry_type === 'date_range' && !from ? 'no readable start date'
+        : from && to && to < from ? 'ends before it starts' : null;
+      if (problem) { summary.rowErrors.push(`${entry.title || 'Entry'}: ${problem}`); continue; }
       await ReferenceEntry.create({
         scheduleId: schedule._id,
         title: entry.title,
@@ -112,6 +122,7 @@ async function confirmFromFile(req, res, next) {
       return res.status(400).json({ error: 'None of the rows were valid, so no schedule was created.', rowErrors: summary.rowErrors });
     }
 
+    created = null;
     if (additionalNotes && additionalNotes.trim()) {
       try {
         const notesForm = new FormData();
@@ -129,6 +140,11 @@ async function confirmFromFile(req, res, next) {
 
     res.status(201).json({ schedule, ...summary });
   } catch (err) {
+    if (created) {
+      const where = { scheduleId: created._id };
+      await Promise.allSettled([Activity.deleteMany(where), ReferenceEntry.deleteMany(where),
+        require('../models/PendingInvite').deleteMany(where), created.deleteOne()]);
+    }
     next(err);
   }
 }

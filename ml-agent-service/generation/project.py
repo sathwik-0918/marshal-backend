@@ -41,8 +41,8 @@ class _Read(BaseModel):
 
 
 _PROMPT = """Read a project plan into fields. In `tasks`, one string per task:
-name | duration in working days | tasks it waits for, ';' separated | people doing it, ';' separated
-1 week = 5 working days. Refer to other tasks by exactly the same names. Leave a part empty if not stated.
+name | duration with its unit, e.g. '3 days' or '2 weeks' | tasks it waits for, ';' separated | people doing it, ';' separated
+Refer to other tasks by exactly the same names. Leave a part empty if not stated.
 days_off: weekdays nobody works. works_every_day: true only if the text says so."""
 
 
@@ -62,7 +62,13 @@ def build_spec(text):
         if not name:
             continue
         number = re.search(r"\d+(\.\d+)?", length)
-        days = math.ceil(float(number.group())) if number else 0
+        amount = float(number.group()) if number else 0
+        if "week" in length.lower():
+            amount *= 7 - len(off)
+            note = f"1 week counted as {7 - len(off)} working days."
+            if note not in notes:
+                notes.append(note)
+        days = math.ceil(amount)
         if not 1 <= days <= 250:
             raise SpecError(f"How many working days does '{name}' take? (1 to 250)")
         tasks.append(Task(name=name, days=days, after=split(after, r";"),
@@ -121,7 +127,7 @@ def solve(spec):
     understood = [["Tasks", str(len(spec.tasks))], ["Starts", nice(spec.start_date)],
                   ["Days off", ", ".join(spec.days_off) or "none"],
                   ["Length", f"{total} working days, finishing {nice(finish)}"],
-                  ["Critical chain", " → ".join(chain)]]
+                  ["One critical chain", " → ".join(chain)]]
     if total > ideal:
         understood.append(["Bottleneck is people", f"with unlimited people it would take {ideal} days; "
                                                    f"shared owners add {total - ideal}"])

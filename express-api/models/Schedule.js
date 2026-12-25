@@ -63,6 +63,7 @@ const scheduleSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       select: false,
     },
+    plannerSpec: { type: mongoose.Schema.Types.Mixed, select: false },
     generationConstraints: {
       type: [mongoose.Schema.Types.Mixed],
       default: [],

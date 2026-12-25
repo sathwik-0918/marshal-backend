@@ -13,6 +13,7 @@ from .graph import columns, link, read_span, topo_order, working_days
 from .schedule_checks import check_blocks
 
 U, DAY = 5, 288  # grid minutes, grid units per day
+UNSURE = "?timeout"
 _domain = getattr(cp_model.Domain, "from_intervals", None) or cp_model.Domain.FromIntervals
 
 
@@ -104,6 +105,8 @@ def build_spec(text, kind):
                     date=read_date(day, f"date of {name}"), time=read_time(at, f"time of {name}"))
         if item.date and not start <= item.date <= end:
             raise SpecError(f"'{name}' is dated outside the event.")
+        if item.time and to_min(item.time) % U:
+            raise SpecError(f"'{name}' starts at {item.time}; use a time in steps of 5 minutes.")
         items.append(item)
         if position.lower() == "first":
             firsts.append(name)
@@ -194,7 +197,10 @@ def _place(spec, seconds=15):
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = seconds
     solver.parameters.num_workers = 8
-    if solver.solve(model) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+    status = solver.solve(model)
+    if status == cp_model.UNKNOWN:
+        return days, None, UNSURE
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return days, None, None
     placed = {name: (solver.value(s), next(k for k, on in chosen[name].items() if solver.value(on)))
               for name, s in start.items()}
@@ -246,6 +252,8 @@ def solve(spec):
     placed = None
     if not problems:
         days, placed, blocker = _place(spec)
+        if blocker == UNSURE:
+            return reply(False, "The solver ran out of time, so this is not proven impossible. Try fewer items.", understood=understood)
         if blocker:
             problems.append(f"'{blocker}' has no legal slot: check its fixed date/time against hours and breaks.")
     if not placed:
@@ -268,6 +276,12 @@ def solve(spec):
         for person in item.people:
             calls[person, day].append((minute, item.name, stage))
     problems = check_blocks(blocks, spec.gap_minutes, spec.rest_minutes)
+    got = {r["title"]: r for r in rows}
+    for item in spec.items:
+        day, at = got[item.name]["scheduledStart"].split("T")
+        if ((item.date and day != item.date) or (item.time and at[:5] != item.time)
+                or (item.stages and got[item.name]["venue"] not in item.stages)):
+            problems.append(f"{item.name} ignores its fixed date, time or venue")
     problems += [f"{b['name']} falls outside the day's hours" for b in blocks
                  if not any(a <= b["start"] % 1440 and b["start"] % 1440 + b["end"] - b["start"] <= z
                             for a, z in segments)]

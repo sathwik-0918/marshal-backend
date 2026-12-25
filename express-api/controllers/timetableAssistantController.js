@@ -1,0 +1,274 @@
+﻿const ReferenceEntry = require('../models/ReferenceEntry');
+const Schedule = require('../models/Schedule');
+const AuditLog = require('../models/AuditLog');
+const AssistantTurn = require('../models/AssistantTurn');
+const DayChange = require('../models/DayChange');
+const Notification = require('../models/Notification');
+const readML = require('../utils/readML');
+const mongoose = require('mongoose');
+
+const STALE = 'The timetable has changed since this preview. Please ask again.';
+const mine = (req) => ({ scheduleId: req.schedule._id, userId: req.user._id });
+const lastChange = (scheduleId) => AuditLog
+  .findOne({ scheduleId, action: { $in: ['timetable_changed', 'timetable_undone'] } })
+  .sort({ _id: -1 }).lean();
+const describeItem = (i) => {
+  const name = `${i.title}${i.section ? ` (Section ${i.section})` : ''}`;
+  if (i.kind === 'removed') return `${name} on ${i.from} is cancelled`;
+  if (i.kind === 'added') return `${name} is added on ${i.to}`;
+  return i.from !== i.to ? `${name} moved from ${i.from} to ${i.to}` : `${name} has a new teacher, room or subject`;
+};
+const summary = (items, date) => `${date ? `Only on ${date}` : 'Timetable updated'}: ${items.slice(0, 3).map(describeItem).join('; ')}${items.length > 3 ? ` and ${items.length - 3} more` : ''}`;
+
+async function notifyMembers(req, message) {
+  const others = req.schedule.members.filter((m) => m.userId && String(m.userId) !== String(req.user._id));
+  if (!others.length) return;
+  await Notification.insertMany(others.map((m) => ({
+    userId: m.userId, scheduleId: req.schedule._id, message, type: 'schedule_change',
+  }))).catch(console.error);
+}
+
+async function history(req, res, next) {
+  try {
+    const turns = await AssistantTurn.find(mine(req)).sort({ _id: -1 }).limit(30).lean();
+    const last = await lastChange(req.schedule._id);
+    res.json({
+      turns: turns.reverse(),
+      version: req.schedule.currentVersion,
+      canUndo: last?.action === 'timetable_changed' && last.newVersion === req.schedule.currentVersion,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function message(req, res, next) {
+  try {
+    const { turnId, option } = req.body;
+    let text = String(req.body.text || '').trim();
+    let ops;
+    let previous = '';
+
+    if (turnId) {
+      const source = await AssistantTurn.findOne({ _id: turnId, ...mine(req) }).lean();
+      const picked = source?.reply?.options?.[option];
+      if (!picked) return res.status(404).json({ error: 'That choice is no longer available. Please ask again.' });
+      text = picked.label;
+      ops = picked.ops;
+    } else {
+      if (!text || text.length > 500) return res.status(400).json({ error: 'Please write up to 500 characters.' });
+      const last = await AssistantTurn.findOne(mine(req)).sort({ _id: -1 }).lean();
+      if (last?.reply?.status === 'ask') previous = `User: ${last.text}\nAssistant asked: ${last.reply.message}`;
+    }
+
+    const readAt = new Date();
+    const today = /^\d{4}-\d{2}-\d{2}$/.test(req.body.today) ? req.body.today : new Date().toLocaleDateString('en-CA');
+    const saved = await DayChange.find({ scheduleId: req.schedule._id, date: { $gte: today } }).sort({ _id: 1 }).lean();
+    const docs = await ReferenceEntry.find({ scheduleId: req.schedule._id, entryType: 'recurring_weekly' }).lean();
+    const entries = docs.map((d) => ({
+      id: String(d._id), title: d.title, weekday: d.weekday, startTime: d.startTime,
+      endTime: d.endTime, venue: d.venue, metadata: d.metadata,
+    }));
+
+    let data;
+    try {
+      const mlRes = await fetch(`${process.env.ML_SERVICE_URL}/timetable/change`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
+        signal: AbortSignal.timeout(90000),
+      });
+      data = await readML(mlRes);
+    } catch (err) {
+      console.error('[assistant] planning service failed:', err.message);
+      return res.status(503).json({ error: 'The assistant is not responding right now. Please try again in a minute.' });
+    }
+
+    const { success, error, ...answer } = data;
+    const turn = await AssistantTurn.create({
+      ...mine(req), text, version: req.schedule.currentVersion, readAt,
+      reply: success ? answer : { status: 'error', message: error || 'I could not work that out.' },
+    });
+    res.json({ turn });
+  } catch (err) {
+    next(err);
+  }
+}
+
+const restoreWrites = (before, addedIds) => [
+  ...addedIds.map((_id) => ({ deleteOne: { filter: { _id } } })),
+  ...before.map((doc) => ({ replaceOne: { filter: { _id: doc._id }, replacement: doc, upsert: true, timestamps: false } })),
+];
+
+let transactionsAvailable;
+async function hasTransactions() {
+  if (transactionsAvailable === undefined) {
+    const info = await mongoose.connection.db.admin().command({ hello: 1 });
+    transactionsAvailable = Boolean(info.setName || info.msg === 'isdbgrid');
+  }
+  return transactionsAvailable;
+}
+
+// Version, entries and history are saved together, or not at all.
+async function commit({ scheduleId, from, writes, rollback, log }) {
+  const run = async (session) => {
+    const opts = session ? { session } : {};
+    const schedule = await Schedule.findOneAndUpdate(
+      { _id: scheduleId, currentVersion: from }, { $inc: { currentVersion: 1 } }, { returnDocument: 'after', ...opts });
+    if (!schedule) throw Object.assign(new Error(STALE), { stale: true });
+    try {
+      await ReferenceEntry.bulkWrite(writes, opts);
+      await AuditLog.create([{ ...log, scheduleId, oldVersion: from, newVersion: schedule.currentVersion }], opts);
+    } catch (err) {
+      if (!session) {
+        if (rollback.length) await ReferenceEntry.bulkWrite(rollback);
+        await Schedule.updateOne({ _id: scheduleId, currentVersion: schedule.currentVersion }, { currentVersion: from });
+      }
+      throw err;
+    }
+    return schedule.currentVersion;
+  };
+  if (!(await hasTransactions())) return run(null);
+  const session = await mongoose.startSession();
+  try {
+    let version;
+    await session.withTransaction(async () => { version = await run(session); });
+    return version;
+  } finally {
+    await session.endSession();
+  }
+}
+
+async function apply(req, res, next) {
+  try {
+    const { turnId, plan } = req.body;
+    const scheduleId = req.schedule._id;
+    const turn = await AssistantTurn.findOne({ _id: turnId, ...mine(req) });
+    const changes = turn?.reply?.plans?.[plan]?.changes;
+    if (!changes?.length) return res.status(404).json({ error: 'That preview is no longer available.' });
+    if (turn.appliedVersion) return res.status(409).json({ error: 'This change was already applied.' });
+    if (turn.version !== req.schedule.currentVersion) return res.status(409).json({ error: STALE });
+    const { date } = turn.reply;
+    if (date) {
+      if (await DayChange.exists({ scheduleId, date, createdAt: { $gt: turn.readAt } })) {
+        return res.status(409).json({ error: STALE });
+      }
+      await DayChange.create({ scheduleId, date, changes, items: turn.reply.plans[plan].items, createdBy: req.user._id });
+      turn.appliedVersion = -1; // saved for one day, so weekly Undo must not touch it
+      await turn.save().catch(console.error);
+      await notifyMembers(req, summary(turn.reply.plans[plan].items, date));
+      return res.json({ version: req.schedule.currentVersion });
+    }
+
+    const before = await ReferenceEntry.find({ _id: { $in: changes.filter((c) => c.id).map((c) => c.id) }, scheduleId }).lean();
+    const byId = new Map(before.map((d) => [String(d._id), d]));
+    if (changes.some((c) => c.id && !(byId.get(c.id)?.updatedAt <= turn.readAt))) {
+      return res.status(409).json({ error: STALE });
+    }
+
+    const addedIds = [];
+    const writes = [];
+    const appliedChanges = [];
+    for (const c of changes) {
+      let { id } = c;
+      const to = c.to && { title: c.to.title, weekday: c.to.day, startTime: c.to.start, endTime: c.to.end };
+      if (!id) {
+        const _id = new mongoose.Types.ObjectId();
+        addedIds.push(_id);
+        id = String(_id);
+        writes.push({ insertOne: { document: {
+          _id, scheduleId, ...to, entryType: 'recurring_weekly', venue: c.to.venue || '',
+          metadata: [c.section && `section: ${c.section}`, c.to.faculty && `faculty: ${c.to.faculty}`].filter(Boolean),
+        } } });
+      } else if (!to) {
+        writes.push({ deleteOne: { filter: { _id: id, scheduleId } } });
+      } else {
+        if (c.to.venue !== c.from.venue) to.venue = c.to.venue;
+        if (c.to.faculty !== c.from.faculty) {
+          const others = (byId.get(id).metadata || []).filter((m) => !/^\s*faculty\s*:/i.test(m));
+          to.metadata = [...others, `faculty: ${c.to.faculty}`];
+        }
+        writes.push({ updateOne: { filter: { _id: id, scheduleId }, update: { $set: to }, runValidators: true } });
+      }
+      appliedChanges.push({ activityId: id, targetModel: 'ReferenceEntry', from: c.from, to: c.to });
+    }
+
+    turn.appliedVersion = await commit({
+      scheduleId, from: turn.version, writes, rollback: restoreWrites(before, addedIds),
+      log: { action: 'timetable_changed', performedBy: req.user._id, before: { entries: before, addedIds }, after: { appliedChanges }, reason: turn.text },
+    });
+    await turn.save().catch(console.error);
+    await notifyMembers(req, summary(turn.reply.plans[plan].items));
+    res.json({ version: turn.appliedVersion });
+  } catch (err) {
+    if (err.stale) return res.status(409).json({ error: STALE });
+    next(err);
+  }
+}
+
+async function undo(req, res, next) {
+  try {
+    const scheduleId = req.schedule._id;
+    const last = await lastChange(scheduleId);
+    if (last?.action !== 'timetable_changed' || last.newVersion !== req.schedule.currentVersion) {
+      return res.status(409).json({ error: 'There is nothing to undo, or the timetable was edited after your last change.' });
+    }
+    const { entries: before, addedIds } = last.before;
+    const current = await ReferenceEntry.find({ scheduleId, _id: { $in: [...before.map((d) => d._id), ...addedIds] } }).lean();
+    const present = new Set(current.map((d) => String(d._id)));
+    const missing = before.map((d) => d._id).filter((id) => !present.has(String(id)));
+    const version = await commit({
+      scheduleId, from: last.newVersion, writes: restoreWrites(before, addedIds),
+      rollback: restoreWrites(current, missing),
+      log: { action: 'timetable_undone', performedBy: req.user._id },
+    });
+    await AssistantTurn.updateMany({ scheduleId, appliedVersion: last.newVersion }, { undone: true }).catch(console.error);
+    await notifyMembers(req, 'The last timetable change was undone.');
+    res.json({ version });
+  } catch (err) {
+    if (err.stale) return res.status(409).json({ error: STALE });
+    next(err);
+  }
+}
+
+async function dayChanges(req, res, next) {
+  try {
+    const scheduleId = req.schedule._id;
+    const from = new Date(Date.now() - 864e5).toISOString().slice(0, 10);
+    const list = await DayChange.find({ scheduleId, date: { $gte: from } }).sort({ date: 1, _id: 1 }).lean();
+    const entries = await ReferenceEntry.find({ scheduleId }).select('updatedAt').lean();
+    const editedAt = new Map(entries.map((e) => [String(e._id), e.updatedAt]));
+    res.json(list.map(({ _id, date, items, changes, createdAt }) => ({
+      _id, date, items,
+      outdated: changes.some((c) => c.id && !c.id.startsWith('extra-') && !(editedAt.get(c.id) <= createdAt)),
+    })));
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function removeDayChange(req, res, next) {
+  try {
+    const scheduleId = req.schedule._id;
+    const found = await DayChange.findOne({ _id: req.params.changeId, scheduleId });
+    // Later changes on that date were built on this one, so they go too.
+    if (found) {
+      await DayChange.deleteMany({ scheduleId, date: found.date, _id: { $gte: found._id } });
+      await notifyMembers(req, 'A one-day change for ' + found.date + ' was removed.');
+    }
+    res.json({ removed: Boolean(found) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function clear(req, res, next) {
+  try {
+    await AssistantTurn.deleteMany(mine(req));
+    res.status(204).send();
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { history, message, apply, undo, clear, dayChanges, removeDayChange };

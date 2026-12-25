@@ -76,6 +76,15 @@ async function updateActivity(req, res, next) {
       if (validCount !== ids.length) {
         return res.status(400).json({ error: 'One or more dependencies are not activities on this schedule' });
       }
+      const all = await Activity.find({ scheduleId: req.schedule._id }).select('dependencies');
+      const deps = new Map(all.map((a) => [String(a._id), (a.dependencies || []).map(String)]));
+      const stack = ids.map(String);
+      const seen = new Set();
+      while (stack.length) {
+        const id = stack.pop();
+        if (id === String(activity._id)) return res.status(400).json({ error: 'That would create a dependency loop' });
+        if (!seen.has(id)) { seen.add(id); stack.push(...(deps.get(id) || [])); }
+      }
       activity.dependencies = ids;
     }
 

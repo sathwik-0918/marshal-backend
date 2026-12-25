@@ -88,6 +88,9 @@ def build_spec(text):
         times = ["09:30-12:30", "13:30-16:30"]
         notes.append("Assumed: two sessions a day, 09:30-12:30 and 13:30-16:30.")
     times = sorted(set(times))
+    for a, b in zip(times, times[1:]):
+        if b.split("-")[0] < a.split("-")[1]:
+            raise SpecError(f"Sessions {a} and {b} overlap.")
     average = sum(to_min(z) - to_min(a) for a, z in (t.split("-") for t in times)) / len(times)
     modules = []
     for line in data.modules:
@@ -97,6 +100,9 @@ def build_spec(text):
         number = re.search(r"\d+(\.\d+)?", count)
         if number:
             sessions = math.ceil(float(number.group()))
+            total = re.search(r"\d+(\.\d+)?", hours)
+            if total and math.ceil(float(total.group()) * 60 / average) != sessions:
+                notes.append(f"{name}: {total.group()} hours and {sessions} sessions disagree; I used {sessions} sessions.")
         else:
             number = re.search(r"\d+(\.\d+)?", hours)
             if not number:
@@ -204,6 +210,8 @@ def solve(spec):
     status, picks = _solve(spec, slots, True)
     if picks is None:
         status, picks = _solve(spec, slots, False)
+        if picks is not None:
+            understood.append(["Note", "Some days repeat a module because the dates are too tight to spread it."])
     if picks is None:
         if status != cp_model.INFEASIBLE:
             return reply(False, "The solver ran out of time. Try a shorter window.", understood=understood)
@@ -231,8 +239,9 @@ def solve(spec):
                      "description": f"Batch: {batch} | Trainer: {trainer} | "
                                     f"Session: {done[batch, module.name]}/{module.sessions}",
                      "requiredResources": trainer})
-        blocks.append({"name": f"{batch} {module.name} {done[batch, module.name]}", "start": s, "end": s + 1,
-                       "lane": room, "people": [trainer, f"batch {batch}"]})
+        begin = date.fromisoformat(day).toordinal() * 1440 + to_min(at)
+        blocks.append({"name": f"{batch} {module.name} {done[batch, module.name]}", "start": begin,
+                       "end": begin + minutes, "lane": room, "people": [trainer, f"batch {batch}"]})
 
     problems = check_blocks(blocks)
     for b, batch in enumerate(spec.batches):

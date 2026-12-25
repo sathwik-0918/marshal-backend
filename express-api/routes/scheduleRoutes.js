@@ -41,10 +41,24 @@ router.post('/generate/preview', requireAuthentication, generateController.previ
 router.post('/generate/confirm', requireAuthentication, generateController.confirmGeneration);
 router.post('/generate/refine', requireAuthentication, generateController.refineGeneration);
 router.post('/generate/explain', requireAuthentication, generateController.explainGeneration);
+const previewAssist = require('../controllers/previewAssistController');
+router.post('/generate/assist', requireAuthentication, previewAssist.assist);
+router.post('/generate/why', requireAuthentication, previewAssist.why);
 router.post('/generate/exam/preview', requireAuthentication, generateExamController.previewExam);
 router.post('/generate/structured/:kind/preview', requireAuthentication, generateStructuredController.previewStructured);
 
 router.use('/:scheduleId', loadSchedule);
+
+const assistant = require('../controllers/timetableAssistantController');
+const managers = [requireAuthentication, requireRole('manager')];
+
+router.get('/:scheduleId/assistant', managers, assistant.history);
+router.post('/:scheduleId/assistant', managers, assistant.message);
+router.post('/:scheduleId/assistant/apply', managers, assistant.apply);
+router.post('/:scheduleId/assistant/undo', managers, assistant.undo);
+router.delete('/:scheduleId/assistant', managers, assistant.clear);
+router.get('/:scheduleId/day-changes', attachUserIfPresent, requireReadAccess, assistant.dayChanges);
+router.delete('/:scheduleId/day-changes/:changeId', managers, assistant.removeDayChange);
 
 router.get('/:scheduleId', attachUserIfPresent, requireReadAccess, scheduleController.getSchedule);
 router.get('/:scheduleId/reference-entries', attachUserIfPresent, requireReadAccess, referenceEntryController.listReferenceEntries);
