@@ -31,6 +31,10 @@ class CompactSpec(BaseModel):
     working_days: list[str] = Field(default_factory=list)
     period_start_times: list[str] = Field(default_factory=list)
     period_length_minutes: int = 50
+    sections: list[str] = Field(default_factory=list)
+    section_rooms: list[str] = Field(default_factory=list)
+    class_daily_cap_minutes: int = 0
+    lab_daily_cap_minutes: int = 0
     rows: list[str] = Field(default_factory=list)
 
 
@@ -49,6 +53,12 @@ _PROMPT = (
     "12:20-1:10, lunch 1:10-1:50, 1:50-2:40, 2:40-3:30, 3:30-4:20' gives exactly 7 periods: "
     "09:50,10:40,11:30,12:20,13:50,14:40,15:30. Never repeat a start time.\n"
     "- period_length_minutes\n"
+    "- sections: every section label the text describes, even if their subjects are listed together\n"
+    "- section_rooms: each section's usual classroom as 'A=AV:402', empty list if none\n"
+    "- In rows, when a subject has the same teacher, room, length and count for several sections, "
+    "write ONE row with their labels joined by commas (A,C,D). Use the short label (A, not CSM A). "
+    "Leave venue empty for a kind=class row held in the section's usual classroom.\n"
+    "- class_daily_cap_minutes, lab_daily_cap_minutes: a daily limit the text states for subjects or labs in general, in minutes (convert hours or periods). A limit for all subjects fills both. 0 if none\n"
     "- rows: one string per distinct subject/activity PER SECTION, exactly 8 fields separated "
     "by '|':\n"
     "  section|subject|kind|minutes|weekly_count|faculty|venue|daily_cap_minutes\n"
@@ -59,8 +69,8 @@ _PROMPT = (
     "if stated, else empty; daily_cap_minutes = a per-day limit for this subject only if "
     "explicitly stated, else empty.\n"
     "  Example row: C|Machine Learning|class|50|5|Mrs. Anitha||\n\n"
-    "Rules: write a row for EVERY subject of EVERY section - never stop early, never merge "
-    "sections, never skip a section because it looks similar to another. Put all sections in "
+    "Rules: write a row for EVERY subject of EVERY section - never stop early, "
+    "never skip a section because it looks similar to another. Put all sections in "
     "the same rows list. Use the same full subject name for the same subject in every "
     "section, and write each person's name identically every time. Use only what the text "
     "states - never invent counts, durations, names or rooms; leave a field empty rather "
@@ -99,7 +109,7 @@ def _retry_after_seconds(message):
     return int(m.group(1) or 0) * 60 + seconds
 
 
-def _invoke_with_backoff(structured_llm, prompt, attempts=3):
+def _invoke_with_backoff(structured_llm, prompt, attempts=5):
     for attempt in range(attempts):
         try:
             return structured_llm.invoke(prompt)
@@ -144,9 +154,9 @@ def _subject_key(name):
     return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
 
 
-def _parse_rows(rows, period_len):
+def _parse_rows(rows, period_len, everyone=()):
     sessions, notes, seen = [], [], set()
-    for raw in rows:
+    for raw in _expand(rows, everyone):
         line = str(raw).strip().strip("`").strip()
         if "|" not in line:
             continue
@@ -163,13 +173,11 @@ def _parse_rows(rows, period_len):
         if duration <= 0 or weekly <= 0:
             continue
         section = _norm_section(section)
-        key = (section.lower(), _subject_key(subject))
+        resolved_kind = _KINDS.get(kind.lower()) or ("class" if duration <= period_len else "special")
+        key = (section.lower(), _subject_key(subject), resolved_kind, duration)
         if key in seen:
             continue
         seen.add(key)
-        resolved_kind = _KINDS.get(kind.lower())
-        if resolved_kind is None:
-            resolved_kind = "class" if duration <= period_len else "special"
         cap_match = re.search(r"\d+", cap)
         sessions.append(SessionRequirement(
             subject_name=subject, session_kind=resolved_kind, duration_minutes=duration,
@@ -177,6 +185,10 @@ def _parse_rows(rows, period_len):
             max_same_day_minutes=int(cap_match.group()) if cap_match else None,
             section=section, venue=venue,
         ))
+    theory = {(s.section, _subject_key(s.subject_name)) for s in sessions if s.session_kind != "lab"}
+    sessions = [s.model_copy(update={"subject_name": f"{s.subject_name} Lab"})
+                if s.session_kind == "lab" and (s.section, _subject_key(s.subject_name)) in theory else s
+                for s in sessions]
     return sessions, notes
 
 
@@ -249,15 +261,23 @@ def _recover_compact(raw_message):
         working_days=[str(d) for d in (first.get("working_days") or [])],
         period_start_times=[str(t) for t in (first.get("period_start_times") or [])],
         period_length_minutes=int(first.get("period_length_minutes") or 50),
+        sections=[str(s) for s in (first.get("sections") or [])],
+        section_rooms=[str(s) for s in (first.get("section_rooms") or [])],
+        class_daily_cap_minutes=int(first.get("class_daily_cap_minutes") or 0),
+        lab_daily_cap_minutes=int(first.get("lab_daily_cap_minutes") or 0),
         rows=[str(r) for item in items for r in (item.get("rows") or [])],
     )
 
 
-def _call_compact(text):
+def _call_compact(text, only=None):
+    prompt = _PROMPT
+    if only is not None:
+        ask = f"Return rows ONLY for section(s) {', '.join(only)}." if only else "Return an empty rows list."
+        prompt = prompt.replace("Text:\n", f"IMPORTANT: {ask} Fill every other field as usual.\n\nText:\n")
     est_input = FIXED_OVERHEAD_TOKENS + int(len(text) / CHARS_PER_TOKEN)
     max_tokens = max(MIN_OUTPUT_TOKENS, min(MAX_OUTPUT_TOKENS, REQUEST_TOKEN_CEILING - est_input))
     structured = _make_llm(max_tokens).with_structured_output(CompactSpec, method="json_schema", strict=False, include_raw=True)
-    out = _invoke_with_backoff(structured, _PROMPT + text)
+    out = _invoke_with_backoff(structured, prompt + text)
     parsed = out.get("parsed") if isinstance(out, dict) else out
     if parsed is not None:
         return parsed
@@ -265,23 +285,163 @@ def _call_compact(text):
     return _recover_compact(out["raw"])
 
 
+SECTIONS_PER_READ = 3
+SINGLE_READ_CHARS = 9000
+_HEADING = re.compile(r"^(#*)\s*(?:\d+[.)]\s*)?(.*)$")
+_SECTION_HEAD = re.compile(r"^section\s+([A-Z]|\d{1,2})\b(?!\s*(?:,|&|and\b|to\b))", re.I)
+
+
+def _max_chars():
+    return int((REQUEST_TOKEN_CEILING - FIXED_OVERHEAD_TOKENS - MIN_OUTPUT_TOKENS) * CHARS_PER_TOKEN)
+
+
+def _tidy(text):
+    """Drops formatting that costs reading room and carries no information."""
+    lines = []
+    for line in text.replace("**", "").splitlines():
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        if not line or re.fullmatch(r"[|:\-\s=_*]+", line):
+            continue
+        if line.startswith("|"):
+            line = re.sub(r"\s*\|\s*", "|", line).strip("|")
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _split_sections(text):
+    """(shared lines, {label: that section's lines}), following 'Section X' headings."""
+    shared, blocks, current, level = [], {}, None, 0
+    for line in text.splitlines():
+        heading = _HEADING.match(line)
+        marks, rest = heading.groups() if heading else ("", line)
+        found = _SECTION_HEAD.match(rest) if len(rest) <= 80 else None
+        if found:
+            if found[1].upper() != current:
+                current, level = found[1].upper(), len(marks)
+        elif marks and len(marks) <= level:
+            current = None
+        (blocks.setdefault(current, []) if current else shared).append(line)
+    if blocks and level == 0:  # plain text: shared rules may sit after the last section
+        shared = shared + list(blocks.values())[-1]
+    return shared, blocks
+
+
+def _expand(rows, everyone=()):
+    """'A,C,D|DAA|...' means one row each for A, C and D."""
+    out = []
+    for raw in rows:
+        line = str(raw).strip().strip("`").strip()
+        head, bar, rest = line.partition("|")
+        if head.strip().lower() in ("all", "all sections"):
+            labels = list(everyone)
+        else:
+            labels = [p for p in re.split(r"\s*(?:[,&+/]|\band\b)\s*", head.strip()) if p]
+        out += [f"{label}|{rest}" for label in labels] if bar and len(labels) > 1 else [line]
+    return out
+
+
+def _read_part(text, labels):
+    """Rows for these sections. Halves the request if the reply would not fit."""
+    try:
+        return _call_compact(text, only=labels)
+    except Exception as error:
+        if len(labels) < 2 or _retry_after_seconds(str(error)) is not None:
+            raise
+        half = len(labels) // 2
+        first, second = _read_part(text, labels[:half]), _read_part(text, labels[half:])
+        first.rows += second.rows
+        first.section_rooms += second.section_rooms
+        return first
+
+
+def _read_all(text, notes):
+    shared, blocks = _split_sections(text) if len(text) > SINGLE_READ_CHARS else ([], {})
+    if len(blocks) > 1:
+        labels, result = list(blocks), None
+        for i in range(0, len(labels), SECTIONS_PER_READ):
+            chunk = labels[i:i + SECTIONS_PER_READ]
+            own = "\n".join(line for k in chunk for line in blocks[k])
+            # "Section D: same as Section A" needs A's text too.
+            cited = {m.upper() for m in re.findall(r"\bsection\s+([A-Z]|\d{1,2})\b", own, re.I)}
+            part = "\n".join(shared + [line for k in labels if k in chunk or k in cited for line in blocks[k]])
+            if len(part) > _max_chars():
+                notes.append(f"The text for sections {', '.join(chunk)} is too long and was cut. Shorten the shared rules.")
+            compact = _read_part(part[:_max_chars()], chunk)
+            if result is None:
+                result = compact
+            else:
+                result.rows += compact.rows
+                result.section_rooms += compact.section_rooms
+        result.sections = labels
+        return result
+
+    if len(text) > _max_chars():
+        notes.append("Your text is too long and the end was not read. Give each section its own 'Section A' heading.")
+        text = text[:_max_chars()]
+    try:
+        compact = _call_compact(text)
+    except Exception as error:
+        if _retry_after_seconds(str(error)) is not None:
+            raise
+        compact = _call_compact(text, only=[])
+        compact.rows = []
+        if len(compact.sections) < 2:
+            raise
+    labels = list(dict.fromkeys(l for l in map(_norm_section, compact.sections) if l))
+    if len(labels) > 1:
+        have = {_norm_section(r.split("|")[0]) for r in _expand(compact.rows, labels)}
+        missing = [l for l in labels if l not in have]
+        for i in range(0, len(missing), SECTIONS_PER_READ):
+            compact.rows += _read_part(text, missing[i:i + SECTIONS_PER_READ]).rows
+    return compact
+
+
+def friendly_error(error):
+    detail = str(error)
+    if "max completion tokens" in detail or "Request too large" in detail:
+        return ("This is more than MARSHAL can read in one go. Give each section its own heading, "
+                "like 'Section A', and write shared rules only once.")
+    if "rate_limit" in detail or "429" in detail:
+        return "The AI reading service has reached its free limit for now. Wait a little and try again."
+    return "Couldn't generate a timetable from this. Try stating weekly counts and durations more explicitly."
+
+
 def extract_spec(requirement_text):
     notes = []
-    text = requirement_text.strip()
-    max_chars = int((REQUEST_TOKEN_CEILING - FIXED_OVERHEAD_TOKENS - MIN_OUTPUT_TOKENS) * CHARS_PER_TOKEN)
-    if len(text) > max_chars:
-        notes.append(f"Your text is {len(text):,} characters but only the first {max_chars:,} fit in one read - "
-                     f"the rest was ignored. Generate a few sections at a time instead.")
-        text = text[:max_chars]
-
-    compact = _call_compact(text)
+    text = _tidy(requirement_text)
+    compact = _read_all(text, notes)
+    text = text[:_max_chars()]
     period_len = compact.period_length_minutes if compact.period_length_minutes > 0 else 50
-    sessions, parse_notes = _parse_rows(compact.rows, period_len)
+    sessions, parse_notes = _parse_rows(compact.rows, period_len, compact.sections)
     notes.extend(parse_notes)
     sessions = _resolve_section_labels(sessions, notes)
 
     for section in _incomplete_sections(sessions):
         sessions = _repair_section(text, section, sessions, period_len, notes)
+
+    read = {s.section for s in sessions}
+    for label in dict.fromkeys(map(_norm_section, compact.sections)):
+        if len(compact.sections) > 1 and label and label not in read:
+            notes.append(f"Section {label} is mentioned, but none of its subjects could be read.")
+
+    for i, s in enumerate(sessions):
+        cap = (compact.lab_daily_cap_minutes if s.session_kind == "lab"
+               else compact.class_daily_cap_minutes if s.session_kind == "class" else 0)
+        if cap and s.max_same_day_minutes is None:
+            if cap >= s.duration_minutes:
+                sessions[i] = s.model_copy(update={"max_same_day_minutes": cap})
+            else:
+                notes.append(f"{s.subject_name}: your {cap}-minute daily limit is shorter than one "
+                             f"{s.duration_minutes}-minute session, so it was not applied.")
+
+    rooms = {}
+    for item in compact.section_rooms:
+        label, equals, room = str(item).partition("=")
+        if equals:
+            rooms[_norm_section(label)] = room.strip()
+    sessions = [s.model_copy(update={"venue": rooms[s.section]})
+                if s.session_kind == "class" and not s.venue and s.section in rooms else s
+                for s in sessions]
 
     sizes = _section_sizes(sessions)
     if sizes:

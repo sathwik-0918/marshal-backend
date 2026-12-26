@@ -107,6 +107,72 @@ def _resource_capacity_check(spec, supply):
     return {"feasible": True}
 
 
+def _block_capacity_check(spec, n_periods, lunch_idx):
+    """A shared room or teacher can only hold so many back-to-back blocks around lunch."""
+    segments = [n_periods] if lunch_idx is None else [lunch_idx + 1, n_periods - lunch_idx - 1]
+    need = {}
+    for req in spec.sessions:
+        span = math.ceil(req.duration_minutes / spec.day_structure.period_length_minutes)
+        if span < 2:
+            continue
+        users = [("room", _venue_key(req.venue), req.venue)]
+        users += [("teacher", _faculty_key(f), f) for f in req.faculty]
+        for kind, key, name in users:
+            if key:
+                total = need.get((kind, key, span), (name, 0))[1]
+                need[(kind, key, span)] = (name, total + req.weekly_count)
+    for (_, _, span), (name, count) in need.items():
+        slots = len(spec.working_days) * sum(length // span for length in segments)
+        if count > slots:
+            return {"feasible": False, "message": (
+                f"{name} is needed for {count} sessions of {span} periods in a row, but a week has room "
+                f"for only {slots}. Use a second room or teacher for some of them, or reduce those sessions.")}
+    return {"feasible": True}
+
+
+def _taken(spec):
+    table = {}
+    for b in spec.busy:
+        table.setdefault((b["kind"], b["key"], b["day"]), []).append((b["start"], b["end"]))
+    return table
+
+
+def _is_taken(table, kind, key, day, start, end):
+    return any(a < end and start < z for a, z in table.get((kind, key, day), ()))
+
+
+def _other_years_check(spec, periods):
+    table, need = _taken(spec), {}
+    for req in spec.sessions:
+        total = math.ceil(req.duration_minutes / spec.day_structure.period_length_minutes) * req.weekly_count
+        users = [("teacher", _faculty_key(f), f) for f in req.faculty] + [("room", _venue_key(req.venue), req.venue)]
+        for kind, key, name in users:
+            if key:
+                need[(kind, key)] = (name, need.get((kind, key), (name, 0))[1] + total)
+    for (kind, key), (name, total) in need.items():
+        free = sum(not _is_taken(table, kind, key, day, a, z) for day in spec.working_days for a, z in periods)
+        if total > free:
+            return {"feasible": False, "message": (
+                f"{name} is needed for {total} periods but is free for only {free}, because of classes in "
+                f"other years. Give some of these classes to another {kind}.")}
+    return {"feasible": True}
+
+
+def for_year(spec, year, busy):
+    """Labels sections like 2-A and records when other years use each teacher and room."""
+    sessions = [s.model_copy(update={"section": f"{year}-{s.section or 'A'}"}) for s in spec.sessions]
+    taken = []
+    for b in busy:
+        users = [("teacher", _faculty_key(n)) for n in re.split(r"[,/&]", b.get("faculty") or "") if n.strip()]
+        users.append(("room", _venue_key(b.get("venue"))))
+        taken += [{"kind": k, "key": v, "day": b["day"], "start": _hhmm_to_min(b["start"]),
+                   "end": _hhmm_to_min(b["end"])} for k, v in users if v]
+    keys = {t["key"] for t in taken if t["kind"] == "teacher"}
+    shared = sorted({f for s in sessions for f in s.faculty if _faculty_key(f) in keys})
+    notes = [f"Also teaching other years, so their times are kept clear: {', '.join(shared)}."] if shared else []
+    return spec.model_copy(update={"sessions": sessions, "busy": taken}), notes
+
+
 def capacity_check(spec: GenerationSpec):
     periods, lunch_idx = _build_periods(spec.day_structure)
     n_periods = len(periods)
@@ -142,6 +208,9 @@ def capacity_check(spec: GenerationSpec):
                 f"session, or add a working day or period."
             )}
 
+    for check in (_block_capacity_check(spec, n_periods, lunch_idx), _other_years_check(spec, periods)):
+        if not check["feasible"]:
+            return check
     return _resource_capacity_check(spec, supply)
 
 
@@ -196,6 +265,19 @@ def _build_core(spec, instances, starts_by_span, n_periods, n_days, forbidden=No
             # section's own occupancy rule - only cross-section sharing matters.
             if len({instances[i]["section"] for i in idx_list}) >= 2:
                 _add_no_overlap(model, x, instances, starts_by_span, idx_list, n_days, n_periods)
+
+    if spec.busy:
+        periods, _ = _build_periods(spec.day_structure)
+        table = _taken(spec)
+        for i, inst in enumerate(instances):
+            users = [("teacher", _faculty_key(f)) for f in inst["faculty"] if "faculty" not in relax]
+            if "venue" not in relax:
+                users.append(("room", _venue_key(inst["venue"])))
+            for d, day in enumerate(spec.working_days):
+                for start in starts_by_span[inst["span"]]:
+                    a, z = periods[start][0], periods[start + inst["span"] - 1][1]
+                    if any(_is_taken(table, kind, key, day, a, z) for kind, key in users):
+                        model.add(x[i, d, start] == 0)
 
     by_req = {}
     for i, inst in enumerate(instances):
@@ -299,7 +381,8 @@ def solve_once(spec, objective_mode="balanced"):
         model.minimize(objective)
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = DEFAULT_SOLVE_SECONDS
+    many = len({inst["section"] for inst in instances}) > 3
+    solver.parameters.max_time_in_seconds = DEFAULT_SOLVE_SECONDS * (2 if many else 1)
     status = solver.solve(model)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None, assumptions, status

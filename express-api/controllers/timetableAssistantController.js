@@ -13,6 +13,17 @@ const lastChange = (scheduleId) => AuditLog
   .findOne({ scheduleId, action: { $in: ['timetable_changed', 'timetable_undone'] } })
   .sort({ _id: -1 }).lean();
 const notifyMembers = (req, message, items = []) => notifyPeople(req.schedule, req.user._id, message, items.map((i) => i.section));
+function summary(items = [], date) {
+  const line = (i) => {
+    const what = `${i.title}${i.section ? ` (Section ${i.section})` : ''}`;
+    if (i.kind === 'moved') return `${what} moved from ${i.from} to ${i.to}`;
+    if (i.kind === 'removed') return `${what} on ${i.from} is cancelled`;
+    if (i.kind === 'added') return `${what} added on ${i.to}`;
+    return `${what} on ${i.to || i.from}: ${[].concat(i.detail || []).join(', ') || 'updated'}`;
+  };
+  const more = items.length > 3 ? ` (and ${items.length - 3} more)` : '';
+  return `${date ? `Only for ${date}: ` : ''}${items.slice(0, 3).map(line).join('; ')}${more}`;
+}
 
 async function history(req, res, next) {
   try {
@@ -225,7 +236,7 @@ async function dayChanges(req, res, next) {
     const entries = await ReferenceEntry.find({ scheduleId }).select('updatedAt').lean();
     const editedAt = new Map(entries.map((e) => [String(e._id), e.updatedAt]));
     res.json(list.map(({ _id, date, items, changes, createdAt }) => ({
-      _id, date, items,
+      _id, date, items, changes,
       outdated: changes.some((c) => c.id && !c.id.startsWith('extra-') && !(editedAt.get(c.id) <= createdAt)),
     })));
   } catch (err) {

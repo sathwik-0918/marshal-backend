@@ -60,7 +60,7 @@ def rows_from(entries):
                      "day": str(e.get("weekday") or "").strip().title(),
                      "start": _time(e.get("startTime")), "end": _time(e.get("endTime")),
                      "venue": _clean(e.get("venue")), "faculty": _clean(meta.get("faculty")),
-                     "section": _clean(meta.get("section"))})
+                     "section": _clean(meta.get("section")), "locked": meta.get("locked") == "yes"})
     alias = identities(p for r in rows for p in people(r["faculty"]))
     for r in rows:
         r["who"] = tuple(sorted({alias[p] for p in people(r["faculty"])}))
@@ -95,7 +95,7 @@ def _sessions(rows):
             out.append(s)
     usual = Counter(s["e"] - s["s"] for s in out).most_common(1)[0][0] if out else 50
     for s in out:
-        s["fixed"] = bool(BREAK.search(s["title"])) and not s["who"]
+        s["fixed"] = (bool(BREAK.search(s["title"])) and not s["who"]) or any(r.get("locked") for r in s["rows"])
         s["lab"] = bool(re.search(r"\blab", key(s["title"] + " " + s["room"]))) or s["e"] - s["s"] >= 2 * usual
         s["orig"] = {f: s[f] for f in ("day", "s", "room", "faculty", "who", "title")}
     return out, sections, usual
@@ -319,6 +319,10 @@ def _free_block(ops, sessions, rows):
     return reply("no_change", message)
 
 
+def _year(section):
+    return section[0] if re.match(r"\d-", section or "") else ""
+
+
 def plan(entries, ops):
     rows = rows_from(entries)
     alias = identities(p for r in rows for p in people(r["faculty"]))
@@ -430,6 +434,11 @@ def plan(entries, ops):
     days = [d for d in WEEK if d in used | requested]
     teaching = _teaching([s for s in sessions if s["orig"]])
     starts = {s["s"] for s in sessions if s["orig"]}
+    year_starts = defaultdict(set)
+    for s in sessions:
+        if s["orig"]:
+            for section in s["sections"]:
+                year_starts[_year(section)].add(s["s"])
     ends = {s["e"] for s in sessions if s["orig"]}
     wanted = [to_min(o["to_start"]) for o in ops if o["to_start"]]
     ends.update(t + sessions[i]["e"] - sessions[i]["s"] for t in wanted for i in targets)
@@ -447,7 +456,8 @@ def plan(entries, ops):
             cands[i] = [(s["day"], s["s"], s["room"])]
             continue
         spots = {(d, t) for d in days for t in starts if t + length in ends
-                 and all(any(a <= t and t + length <= z for a, z in teaching[x]) for x in s["sections"])}
+                 and all(t in year_starts[_year(x)] and any(a <= t and t + length <= z for a, z in teaching[x])
+                         for x in s["sections"])}
         if i in targets:  # an exact time you ask for may be outside usual hours, never over lunch
             spots |= {(d, t) for d in days for t in wanted
                       if not any(_in_gap(teaching[x], t, t + length) for x in s["sections"])}

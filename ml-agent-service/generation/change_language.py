@@ -148,6 +148,7 @@ unclear = anything else
 subject, faculty, section, room, day, start pick WHICH classes. other_* pick the second class of a swap. Copy names exactly from the lists below and leave a field empty if the message doesn't restrict it.
 position: "first" or "last" when the message means the first or last class of a day.
 every_match: true when all matching classes are meant ("all", "every", "for all sections").
+Sections like 2-A mean year 2 section A ("2nd year A", "second year section A"). For "all 2nd year sections", give one operation per section.
 lab_only: true when labs are meant.
 to_days, to_start, earliest, latest_end say where classes should go. avoid_days, avoid_from, avoid_to say when they must not be. For block, put days and hours in the avoid_* fields.
 Times are 24-hour HH:MM. In this college, "3" or "after 3" means 15:00.

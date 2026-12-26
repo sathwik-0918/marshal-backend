@@ -83,13 +83,16 @@ def generate_timetable(payload: dict):
         return {"success": False, "error": "No requirements provided"}
     try:
         spec, notes = requirement_extractor.extract_spec(text)
+        if payload.get("year"):
+            spec, shared = timetable_solver.for_year(spec, payload["year"], payload.get("busy") or [])
+            notes = notes + shared
         result = timetable_solver.generate_options(spec)
         summary = timetable_solver.section_summary(spec)
         notes = notes + timetable_solver.fill_notes(summary)
-    except Exception:
+    except Exception as error:
         traceback.print_exc()
-        return {"success": False, "error": "Couldn't generate a timetable from this. Try stating weekly counts and durations more explicitly."}
-    return {"success": True, "spec": spec.model_dump(), "extraction_notes": notes, "section_summary": summary, **result}
+        return {"success": False, "error": requirement_extractor.friendly_error(error)}
+    return {"success": True, "spec": spec.model_dump(exclude={"busy"}), "extraction_notes": notes, "section_summary": summary, **result}
 
 
 @app.post("/generate/exam")

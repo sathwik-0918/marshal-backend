@@ -148,6 +148,7 @@ class GenerationSpec(BaseModel):
     working_days: list[str] = Field(description="e.g. ['Monday', 'Tuesday', ..., 'Saturday']")
     day_structure: DayStructure
     sessions: list[SessionRequirement]
+    busy: list[dict] = Field(default_factory=list)  # teachers and rooms used by other years
     
 class FeedbackConstraint(BaseModel):
     constraint_type: str = Field(description="separate_days | avoid_day | require_day | time_preference | faculty_unavailable | unsupported")

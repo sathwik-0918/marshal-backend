@@ -4,7 +4,7 @@ const toEngine = (list) => list.map((e, i) => ({
   id: String(i), title: e.title, weekday: e.weekday, startTime: e.start_time,
   endTime: e.end_time, venue: e.venue, metadata: e.metadata,
 }));
-const usable = (list) => Array.isArray(list) && list.length > 0 && list.length <= 1000;
+const usable = (list) => Array.isArray(list) && list.length > 0 && list.length <= 3000;
 
 async function forward(res, path, body) {
   try {

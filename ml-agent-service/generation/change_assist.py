@@ -9,6 +9,20 @@ NOT_TIME = r"(?!\s*(?:period|slot|block|hour|session|time|day))"
 ANY_ROOM = re.compile(rf"\b{OTHER}(?:class\s?room|room|laboratory|lab|venue|hall)s?\b{NOT_TIME}", re.I)
 ANY_TEACHER = re.compile(rf"\b(?:{OTHER}(?:teacher|lecturer|faculty|professor|staff)|some(?:one|body) else|substitute)\b", re.I)
 VAGUE = re.compile(r"\b(?:another|other|different|any|available|free|someone)\b", re.I)
+YEAR_SAID = re.compile(r"\b(?:[1-4]\s*(?:st|nd|rd|th)?|first|second|third|fourth|final)[\s-]*year\b"
+                      r"|\byear\s*[1-4]\b|\b[1-4]-[a-h]\b|\b(?:all|every|each) years?\b", re.I)
+
+
+def year_question(text, rows):
+    asked = re.search(r"\bsec(?:tion)?\s*-?\s*([a-h])\b", text, re.I)
+    if not asked or YEAR_SAID.search(text):
+        return None
+    letter = asked[1].upper()
+    years = sorted({s.split("-")[0] for r in rows for s in r["sections"] if s.endswith(f"-{letter}")})
+    if len(years) < 2:
+        return None
+    return stop("ask", f"Section {letter} exists in years {', '.join(years)}. Which one? "
+                       f"For example: 'year {years[0]} section {letter}'.")
 
 
 def norm(value):
@@ -31,7 +45,8 @@ def read(entries):
     return [{"title": e.get("title") or "", "day": e.get("weekday") or "",
              "start": e.get("startTime") or "", "end": e.get("endTime") or "", "room": e.get("venue") or "",
              "teachers": [t for t in re.split(r"\s*(?:,|&|/)\s*", tag(e, "faculty")) if t],
-             "sections": [s.strip().upper() for s in tag(e, "section").split(",") if s.strip()]}
+             "sections": [s.strip().upper() for s in tag(e, "section").split(",") if s.strip()],
+             "locked": tag(e, "locked") == "yes"}
             for e in entries if e.get("weekday")]
 
 
@@ -97,9 +112,13 @@ def narrow(rows, op, side="", date=""):
             return [], (f"{who} has no {subject or 'class'} on {day}. It is on {slots(found)}. "
                         f"Ask again with one of those days.{extra}")
         found = same
-    for name, field in (("room", "room"), ("start", "start")):
-        if get(name):
-            found = [r for r in found if norm(r[field]) == norm(get(name))] or found
+    if get("room"):
+        same = [r for r in found if norm(r["room"]) == norm(get("room"))]
+        if not same:
+            return [], f"{who} has no {subject or 'class'} in {get('room')}. It is on {slots(found)}."
+        found = same
+    if get("start"):
+        found = [r for r in found if norm(r["start"]) == norm(get("start"))] or found
     end = op.get("position")
     if end in ("first", "last") and not side and not subject:
         groups = {}
@@ -215,6 +234,9 @@ def fill(op, text, rows, date):
 
 def smart(text, ops, entries, run, date=""):
     rows = read(entries)
+    question = year_question(text, rows)
+    if question:
+        return question
     ops = [dict(op) for op in ops]
     notes = []
     for op in ops:
@@ -223,6 +245,13 @@ def smart(text, ops, entries, run, date=""):
             return instead
         if note:
             notes.append(note)
+    for op in ops:
+        if op.get("kind") in ("move", "cancel", "change", "swap"):
+            targets, _ = narrow(rows, op, date=date)
+            if targets and all(t["locked"] for t in targets):
+                return stop("impossible", "That class belongs to a year that is already saved. "
+                                      "Change it after saving, using Ask MARSHAL.")
+
     result = run(ops)
     message, status = result.get("message") or "", result.get("status")
     if status != "ready" and "couldn" in message and "find" in message:

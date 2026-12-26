@@ -43,17 +43,17 @@ async function confirmGeneration(req, res, next) {
       generationConstraints: Array.isArray(constraints) ? constraints : [],
     });
 
-    for (const entry of referenceEntries) {
-      if (!entry.title || entry.entry_type !== 'recurring_weekly') continue;
-      await ReferenceEntry.create({
-        scheduleId: schedule._id, title: entry.title, entryType: 'recurring_weekly',
-        weekday: entry.weekday, startTime: entry.start_time, endTime: entry.end_time,
-        venue: entry.venue || '',
-        metadata: entry.metadata || [],
-      });
+    const docs = referenceEntries
+      .filter((e) => e.title && e.entry_type === 'recurring_weekly')
+      .map((e) => ({ scheduleId: schedule._id, title: e.title, entryType: 'recurring_weekly', weekday: e.weekday,
+        startTime: e.start_time, endTime: e.end_time, venue: e.venue || '', metadata: e.metadata || [] }));
+    try {
+      await ReferenceEntry.insertMany(docs);
+    } catch (err) {
+      await Promise.all([ReferenceEntry.deleteMany({ scheduleId: schedule._id }), schedule.deleteOne()]);
+      throw err;
     }
-
-    await AuditLog.create({ scheduleId: schedule._id, action: 'schedule_generated', performedBy: req.user._id, after: { scheduleId: schedule._id, count: referenceEntries.length } });
+    await AuditLog.create({ scheduleId: schedule._id, action: 'schedule_generated', performedBy: req.user._id, after: { scheduleId: schedule._id, count: docs.length } });
     res.status(201).json({ schedule });
   } catch (err) {
     next(err);
