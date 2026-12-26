@@ -6,6 +6,7 @@ import traceback
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from generation import sports, mess, academic_calendar, project, crt, timeline, change_engine, change_language
+from generation.change_assist import smart
 from generation.common import SpecError as GeneratorSpecError
 from generation import requirement_extractor, timetable_solver, feedback_extractor, exam_requirements, exam_solver
 from schemas import AgentRequest, AgentResponse, GenerationSpec, FeedbackConstraint
@@ -161,27 +162,32 @@ def timetable_change(payload: dict):
     try:
         entries, ops = payload.get("entries") or [], payload.get("ops")
         today = payload.get("today") or ""
+        previous = payload.get("previous") or ""
         if ops:
+            text = payload.get("request") or ""
             ops = [change_language.Op(**op).model_dump() for op in ops]
         else:
             text = (payload.get("request") or "").strip()
             if not text or len(text) > 500:
                 return {"success": False, "error": "Please describe the change in up to 500 characters."}
-            read = change_language.interpret(text, entries, payload.get("previous") or "", today)
+            read = change_language.interpret(text, entries, previous, today)
             ops = read["ops"]
             if read["ask"]:
                 return {"success": True, **change_engine.reply("ask", read["ask"], options=read["options"])}
+        asked = f"{previous} {text}"
         changes = [op for op in ops if op["kind"] not in ("show", "free")]
         on = next((op["date"] for op in changes if op["date"]), "")
         if not changes:
             result = change_engine.answer(entries, ops[0])
         elif not on:
-            result = change_engine.plan(entries, changes)
+            result = smart(asked, changes, entries, lambda o: change_engine.plan(entries, o))
         elif not today:  # the generator preview sends no date
             result = change_engine.reply("impossible", "This is a preview of the weekly timetable. "
                                                        "Save it first, then you can change a single day.")
         else:
-            result = change_engine.plan_for_date(entries, changes, on, today, payload.get("overrides") or [])
+            result = smart(asked, changes, entries,
+                           lambda o: change_engine.plan_for_date(entries, o, on, today, payload.get("overrides") or []),
+                           date=on)
         return {"success": True, **result,
                 "understood": [line for line in map(change_language.describe, changes) if line]}
     except GeneratorSpecError as error:

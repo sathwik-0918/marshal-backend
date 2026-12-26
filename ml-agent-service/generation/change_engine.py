@@ -327,6 +327,7 @@ def plan(entries, ops):
         return reply("impossible", "This timetable has no classes with a day, start time and end time yet.")
     rules, removed, targets, blocks, added, same_day = defaultdict(list), set(), set(), [], [], set()
     expect = {}
+    day_rules = []
     requested = set()
 
     for index, op in enumerate(ops):
@@ -372,6 +373,19 @@ def plan(entries, ops):
                 for one, two in ((a, b), (b, a)):
                     spot = (sessions[two]["day"], sessions[two]["s"])
                     rules[one].append(lambda d, t, e, r, spot=spot: (d, t) == spot)
+        elif kind in {"separate", "limit"}:
+            def members(subject, section):
+                return [i for i, s in enumerate(sessions) if s["orig"] and not s["fixed"]
+                        and (not subject or key(s["title"]) == key(subject))
+                        and (not section or section in s["sections"])
+                        and (not op["faculty"] or op["faculty"] in s["who"])]
+            scope = [op["section"]] if op["section"] else ([""] if op["faculty"] else sections)
+            groups = [(members(op["subject"], x), members(op["other_subject"], x) if kind == "separate" else [])
+                      for x in scope]
+            if kind == "separate" and not (op["subject"] and op["other_subject"] and any(a and b for a, b in groups)):
+                return reply("ask", "Which two subjects should be on different days?")
+            day_rules.append((kind, max(1, op["count"]), groups))
+            targets.update(i for a, b in groups for i in a + b)
         elif kind in {"move", "cancel", "change"}:
             hit = _find(sessions, op)
             if not hit:
@@ -501,6 +515,23 @@ def plan(entries, ops):
     if len(added) <= len(days) and not any(o["kind"] == "add" and o["to_days"] for o in ops):
         for day in days:
             model.add(sum(x[i, c] for i in added for c in cands[i] if c[0] == day) <= 1)
+    def on_day(i, day):
+        return [x[i, c] for c in cands[i] if c[0] == day] if i in cands else []
+
+    for kind, count, groups in day_rules:
+        for a, b in groups:
+            for day in days:
+                if kind == "limit":
+                    picks = [v for i in a for v in on_day(i, day)]
+                    if len(picks) > count:
+                        model.add(sum(picks) <= count)
+                    continue
+                for i in a:
+                    for j in b:
+                        first, second = on_day(i, day), on_day(j, day)
+                        if i != j and first and second:
+                            model.add(sum(first) + sum(second) <= 1)
+
     model.minimize(sum(cost))
 
     solver = cp_model.CpSolver()
@@ -576,6 +607,13 @@ def plan(entries, ops):
             _blocked(b, {**r, "sections": {r["section"]}, "lab": r["id"] in lab_ids}, r["day"],
                      to_min(r["start"]), to_min(r["end"]), r["venue"])
             for b in blocks for r in after if valid(r) and not (BREAK.search(r["title"]) and not r["who"]))
+        where = lambda i: next((by_id[r["id"]]["day"] for r in sessions[i]["rows"] if r["id"] in by_id), None)
+        for kind, count, groups in day_rules:
+            for a, b in groups:
+                if kind == "limit":
+                    broken = broken or any(n > count for d, n in Counter(map(where, a)).items() if d)
+                else:
+                    broken = broken or bool({where(i) for i in a} & ({where(j) for j in b} - {None}))
         if broken:
             return reply("impossible", "I couldn't build a timetable that passes the safety check, so nothing was changed.")
 
@@ -632,6 +670,8 @@ def plan(entries, ops):
                           "so classes can only trade places.")
     if blocks and len(ops) == 1:
         other_days = [_choice(ops, 0, "Remove those classes instead", drop=True)]
+    if day_rules:
+        reasons.append("There aren't enough days or free periods to follow that rule.")
     return reply("impossible", "That isn't possible, even after rearranging other classes.",
                  reasons=list(dict.fromkeys(reasons))[:6], notes=notes, options=other_days)
 

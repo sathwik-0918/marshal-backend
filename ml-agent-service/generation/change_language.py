@@ -140,6 +140,8 @@ cancel = remove classes for good
 change = same class, new teacher, room or subject
 add = new classes
 block = a teacher, room, section or everyone cannot be used on certain days or hours (someone being absent, on leave or unavailable is a block)
+separate = two subjects must not be on the same day (subject and other_subject)
+limit = a teacher, section or subject may have at most count classes in one day
 show = the user asks which classes, when, where or who (no change wanted)
 free = the user asks when a teacher, section or room is free
 unclear = anything else
@@ -253,4 +255,9 @@ def describe(op):
     if kind == "add":
         section = f" for Section {op['section']}" if op["section"] else ""
         return f"Add {op['count']} {op['new_subject'] or op['subject']} class(es){section}"
+    if kind == "separate":
+        return f"Keep {op['subject']} and {op['other_subject']} on different days"
+    if kind == "limit":
+        who = ", ".join(p for p in (op["subject"] or op["faculty"], f"Section {op['section']}" if op["section"] else "") if p)
+        return f"At most {op['count']} {'class' if op['count'] == 1 else 'classes'} a day for {who or 'each section'}"
     return ""

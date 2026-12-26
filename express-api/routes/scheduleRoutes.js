@@ -57,6 +57,11 @@ router.post('/:scheduleId/assistant', managers, assistant.message);
 router.post('/:scheduleId/assistant/apply', managers, assistant.apply);
 router.post('/:scheduleId/assistant/undo', managers, assistant.undo);
 router.delete('/:scheduleId/assistant', managers, assistant.clear);
+const people = require('../controllers/peopleController');
+router.get('/:scheduleId/people', managers, people.list);
+router.post('/:scheduleId/people', managers, people.save);
+router.post('/:scheduleId/people/file', managers, upload.single('file'), people.readFile);
+router.delete('/:scheduleId/people/:personId', managers, people.remove);
 router.get('/:scheduleId/day-changes', attachUserIfPresent, requireReadAccess, assistant.dayChanges);
 router.delete('/:scheduleId/day-changes/:changeId', managers, assistant.removeDayChange);
 

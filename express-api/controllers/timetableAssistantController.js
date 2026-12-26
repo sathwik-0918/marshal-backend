@@ -3,7 +3,7 @@ const Schedule = require('../models/Schedule');
 const AuditLog = require('../models/AuditLog');
 const AssistantTurn = require('../models/AssistantTurn');
 const DayChange = require('../models/DayChange');
-const Notification = require('../models/Notification');
+const { notifyPeople } = require('../services/notify');
 const readML = require('../utils/readML');
 const mongoose = require('mongoose');
 
@@ -12,21 +12,7 @@ const mine = (req) => ({ scheduleId: req.schedule._id, userId: req.user._id });
 const lastChange = (scheduleId) => AuditLog
   .findOne({ scheduleId, action: { $in: ['timetable_changed', 'timetable_undone'] } })
   .sort({ _id: -1 }).lean();
-const describeItem = (i) => {
-  const name = `${i.title}${i.section ? ` (Section ${i.section})` : ''}`;
-  if (i.kind === 'removed') return `${name} on ${i.from} is cancelled`;
-  if (i.kind === 'added') return `${name} is added on ${i.to}`;
-  return i.from !== i.to ? `${name} moved from ${i.from} to ${i.to}` : `${name} has a new teacher, room or subject`;
-};
-const summary = (items, date) => `${date ? `Only on ${date}` : 'Timetable updated'}: ${items.slice(0, 3).map(describeItem).join('; ')}${items.length > 3 ? ` and ${items.length - 3} more` : ''}`;
-
-async function notifyMembers(req, message) {
-  const others = req.schedule.members.filter((m) => m.userId && String(m.userId) !== String(req.user._id));
-  if (!others.length) return;
-  await Notification.insertMany(others.map((m) => ({
-    userId: m.userId, scheduleId: req.schedule._id, message, type: 'schedule_change',
-  }))).catch(console.error);
-}
+const notifyMembers = (req, message, items = []) => notifyPeople(req.schedule, req.user._id, message, items.map((i) => i.section));
 
 async function history(req, res, next) {
   try {
@@ -156,7 +142,7 @@ async function apply(req, res, next) {
       await DayChange.create({ scheduleId, date, changes, items: turn.reply.plans[plan].items, createdBy: req.user._id });
       turn.appliedVersion = -1; // saved for one day, so weekly Undo must not touch it
       await turn.save().catch(console.error);
-      await notifyMembers(req, summary(turn.reply.plans[plan].items, date));
+      await notifyMembers(req, summary(turn.reply.plans[plan].items, date), turn.reply.plans[plan].items);
       return res.json({ version: req.schedule.currentVersion });
     }
 
@@ -198,7 +184,7 @@ async function apply(req, res, next) {
       log: { action: 'timetable_changed', performedBy: req.user._id, before: { entries: before, addedIds }, after: { appliedChanges }, reason: turn.text },
     });
     await turn.save().catch(console.error);
-    await notifyMembers(req, summary(turn.reply.plans[plan].items));
+    await notifyMembers(req, summary(turn.reply.plans[plan].items), turn.reply.plans[plan].items);
     res.json({ version: turn.appliedVersion });
   } catch (err) {
     if (err.stale) return res.status(409).json({ error: STALE });
