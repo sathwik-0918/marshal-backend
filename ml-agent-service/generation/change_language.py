@@ -3,12 +3,13 @@ import difflib
 import re
 from collections import Counter
 from datetime import date, timedelta
+from functools import lru_cache
 from typing import List
 
 from pydantic import BaseModel, Field, model_validator
 
 from . import requirement_extractor as rq
-from .change_engine import HONORIFICS, key, rows_from, valid
+from .change_engine import HONORIFICS, _year, key, rows_from, valid
 from .common import WEEK, SpecError, read_days, read_time, to_min
 
 LABELS = {"subject": "subject", "faculty": "teacher", "section": "section", "room": "room"}
@@ -27,6 +28,7 @@ class Op(BaseModel):
     subject: str = ""
     faculty: str = ""
     section: str = ""
+    year: str = ""
     room: str = ""
     day: str = ""
     start: str = ""
@@ -56,6 +58,8 @@ class Op(BaseModel):
         if not isinstance(data, dict):
             return data
         data = {k: v for k, v in data.items() if v not in (None, "")}
+        if "year" in data:
+            data["year"] = str(data["year"])
         for k in ("to_days", "avoid_days"):
             if isinstance(data.get(k), str):
                 data[k] = [data[k]]
@@ -74,7 +78,9 @@ class _Read(BaseModel):
         return {k: v for k, v in data.items() if v is not None} if isinstance(data, dict) else data
 
 
+@lru_cache(maxsize=256)
 def _ask_model(prompt, text):
+    # An identical request is answered from memory, which saves the AI quota.
     """Only filled fields are requested, so the answer stays short."""
     fields = ", ".join(f for f in Op.model_fields if f not in ("kind", "picked", "drop", "date"))
     ask = (f'{prompt}\nReply with one JSON object with keys "ops", "date_only", "date", "question". '
@@ -116,6 +122,49 @@ def _candidates(value, choices, field):
     return [c for c in choices if key(c) in close]
 
 
+def _relevant(said, names, limit=30):
+    """Schema linking: with many names, send the AI only the ones the message could mean,
+    best matches first. Whatever it answers is still matched against the full list here."""
+    if len(names) <= limit:
+        return names, False
+    words = {w[:-2] if w.endswith("'s") else w for w in re.findall(r"[\w']+", key(said))}
+    longer = {w for w in words if len(w) > 2 and w not in {"and", "the", "for", "class", "classes"}}
+
+    def score(name):
+        mine = [w for w in re.findall(r"\w+", key(name)) if w not in HONORIFICS]
+        short = _initials(name)
+        exact = " ".join(mine) in words or (len(short) > 1 and short in words)  # "OS", "ML"
+        close = sum(any(difflib.SequenceMatcher(None, a, b).ratio() > 0.78 or (len(a) > 3 and b.startswith(a))
+                        for a in longer) for b in mine if len(b) > 1)
+        return close + 3 * exact
+
+    ranked = sorted(((score(n), n) for n in names), key=lambda pair: (-pair[0], pair[1]))
+    return [n for points, n in ranked if points][:limit], True
+
+
+def _shape(rows):
+    """Periods and lunch break of one set of classes."""
+    length = Counter(to_min(r["end"]) - to_min(r["start"]) for r in rows).most_common(1)[0][0]
+    periods = tuple(sorted({(r["start"], r["end"]) for r in rows if to_min(r["end"]) - to_min(r["start"]) == length}))
+    gaps = [(to_min(b[0]) - to_min(a[1]), a[1], b[0]) for a, b in zip(periods, periods[1:])]
+    lunch = max(gaps, default=(0, "", ""))
+    return periods, (lunch[1:] if lunch[0] > 15 else ())
+
+
+def _day_lines(rows):
+    years = sorted({_year(r["section"]) for r in rows} - {""})
+    shapes = {y: _shape([r for r in rows if _year(r["section"]) == y]) for y in years} or {"": _shape(rows)}
+    same = len(set(shapes.values())) == 1
+    lines = [] if same else ["Years differ in timing. Use the year the message means."]
+    for year, (periods, lunch) in list(shapes.items())[:1 if same else None]:
+        who = "" if same else f"Year {year} "
+        lines.append(f"{who}Periods: {', '.join(f'{n}={a}-{b}' for n, (a, b) in enumerate(periods, 1))}")
+        if lunch:
+            lines.append(f'{who}Lunch break: {lunch[0]} to {lunch[1]}. "After lunch" means earliest {lunch[1]}; '
+                         f'"before lunch" means latest_end {lunch[0]}.')
+    return "\n".join(lines)
+
+
 def interpret(text, entries, previous="", today=""):
     rows = [r for r in rows_from(entries) if valid(r)]
     if not rows:
@@ -126,12 +175,14 @@ def interpret(text, entries, previous="", today=""):
         "section": sorted({r["section"] for r in rows if r["section"]}),
         "room": sorted({r["venue"] for r in rows if r["venue"]}),
     }
-    length = Counter(to_min(r["end"]) - to_min(r["start"]) for r in rows).most_common(1)[0][0]
-    periods = sorted({(r["start"], r["end"]) for r in rows if to_min(r["end"]) - to_min(r["start"]) == length})
-    gaps = [(to_min(b[0]) - to_min(a[1]), a[1], b[0]) for a, b in zip(periods, periods[1:])]
-    lunch = max(gaps, default=(0, "", ""))
     start = date.fromisoformat(today) if today else date.today()
     coming = ", ".join(f"{WEEK[(start + timedelta(i)).weekday()]} {start + timedelta(i)}" for i in range(14))
+    def listed(label, field):
+        shown, cut = _relevant(f"{previous} {text}", names[field])
+        if not cut:
+            return f"{label}: {'; '.join(shown)}"
+        return f"{label} that look relevant (if the one meant is missing, copy it as written): {'; '.join(shown) or 'none'}"
+
     prompt = f"""You turn a message about a weekly class timetable into operations. Understand the meaning in any wording, slang or typos.
 Kinds:
 move = particular classes go to another day or time
@@ -148,19 +199,18 @@ unclear = anything else
 subject, faculty, section, room, day, start pick WHICH classes. other_* pick the second class of a swap. Copy names exactly from the lists below and leave a field empty if the message doesn't restrict it.
 position: "first" or "last" when the message means the first or last class of a day.
 every_match: true when all matching classes are meant ("all", "every", "for all sections").
-Sections like 2-A mean year 2 section A ("2nd year A", "second year section A"). For "all 2nd year sections", give one operation per section.
+year: "1" to "4" only when a whole year is meant ("all 2nd years", "third year", "final year" is 4). For one section use section, written like 2-A ("2nd year A"). An absent teacher gets no year or section unless the message names one.
 lab_only: true when labs are meant.
 to_days, to_start, earliest, latest_end say where classes should go. avoid_days, avoid_from, avoid_to say when they must not be. For block, put days and hours in the avoid_* fields.
 Times are 24-hour HH:MM. In this college, "3" or "after 3" means 15:00.
 date_only: true only when a change is for one particular date (today, tomorrow, next Monday, 29 Dec, this week only). Then put that date in date as YYYY-MM-DD, using these coming days: {coming}. "Every Monday" is not date_only.
 If you cannot tell what is wanted, use kind unclear and put one short friendly question in question.
 Days with classes: {', '.join(d for d in WEEK if any(r['day'] == d for r in rows))}
-Subjects: {'; '.join(names['subject'])}
-Teachers: {'; '.join(names['faculty'])}
+{listed('Subjects', 'subject')}
+{listed('Teachers', 'faculty')}
 Sections: {', '.join(names['section']) or 'only one section'}
-Rooms: {', '.join(names['room'])}
-Periods: {', '.join(f'{n}={a}-{b}' for n, (a, b) in enumerate(periods, 1))}
-{f'Lunch break: {lunch[1]} to {lunch[2]}. "After lunch" means earliest {lunch[2]}; "before lunch" means latest_end {lunch[1]}.' if lunch[0] > 15 else ''}
+{listed('Rooms', 'room')}
+{_day_lines(rows)}
 {f'Earlier in this chat (the new message may answer it):{chr(10)}{previous}' if previous else ''}"""
     data = _ask_model(prompt, text)
 
@@ -171,6 +221,15 @@ Periods: {', '.join(f'{n}={a}-{b}' for n, (a, b) in enumerate(periods, 1))}
         d["drop"] = False
         d["date"] = data.date.strip() if data.date_only else ""
         d["position"] = d["position"].lower() if d["position"].lower() in {"first", "last"} else ""
+        years = sorted({_year(x) for x in names["section"]} - {""})
+        year = re.sub(r"\D", "", d["year"])[:1]
+        if year and years and year not in years:
+            raise SpecError(f"There is no year {year} in this timetable. It has year {', '.join(years)}.")
+        d["year"] = year if years else ""
+        for p in ("", "other_"):
+            letter = re.fullmatch(r"(?:sec(?:tion)?\s*)?([a-h])", d[p + "section"].strip(), re.I)
+            if d["year"] and letter:
+                d[p + "section"] = f"{d['year']}-{letter[1].upper()}"
         for p in ("", "other_"):
             for field in LABELS:
                 value = d[p + field].strip()
@@ -189,6 +248,8 @@ Periods: {', '.join(f'{n}={a}-{b}' for n, (a, b) in enumerate(periods, 1))}
                                     f"It has: {', '.join(names[field][:12]) or 'none'}.")
             day = read_days([d[p + "day"]])
             d[p + "day"] = day[0] if day else ""
+        if d["section"]:
+            d["year"] = ""
         if d["new_faculty"]:
             found = _candidates(d["new_faculty"], names["faculty"], "faculty")
             d["new_faculty"] = found[0] if len(found) == 1 else d["new_faculty"]
@@ -223,6 +284,8 @@ def _what(op, p=""):
         words.append(f"by {op[p + 'faculty']}")
     if op[p + "section"]:
         words.append(f"of Section {op[p + 'section']}")
+    elif op.get("year"):
+        words.append(f"of Year {op['year']}")
     if op[p + "room"]:
         words.append(f"in {op[p + 'room']}")
     return " ".join(w for w in words if w)
@@ -236,7 +299,7 @@ def describe(op):
                                  f"before {op['avoid_to']}" if op["avoid_to"] else "") if x)
     kind = op["kind"]
     if kind == "block":
-        who = op["faculty"] or op["subject"] or op["room"] or (f"Section {op['section']}" if op["section"] else "everyone")
+        who = op["faculty"] or op["subject"] or op["room"] or (f"Section {op['section']}" if op["section"] else f"Year {op['year']}" if op.get("year") else "everyone")
         return f"Keep {who} free {hours}"
     if kind == "cancel":
         return f"Remove the {_what(op)}"

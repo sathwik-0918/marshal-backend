@@ -142,6 +142,8 @@ def _fits(op, day, start, end, room):
 
 
 def _blocked(block, s, day, start, end, room):
+    if not _in_year(s["sections"], block.get("year")):
+        return False
     if block["subject"] and key(s["title"]) != key(block["subject"]):
         return False
     if block["faculty"] and block["faculty"] not in s["who"]:
@@ -158,7 +160,7 @@ def _blocked(block, s, day, start, end, room):
 def _matches(s, op, p=""):
     subject = op[p + "subject"]
     titles = {key(subject), key(subject) + " lab"} if op["lab_only"] else {key(subject)}
-    return (not s["fixed"] and (not subject or key(s["title"]) in titles)
+    return (not s["fixed"] and _in_year(s["sections"], op.get("year")) and (not subject or key(s["title"]) in titles)
             and (not op[p + "faculty"] or op[p + "faculty"] in s["who"])
             and (not op[p + "section"] or op[p + "section"] in s["sections"])
             and (not op[p + "room"] or key(s["room"]) == key(op[p + "room"]))
@@ -268,21 +270,25 @@ def _snap(r):
 
 
 def _clashes(rows):
-    found, timed = set(), [r for r in rows if valid(r)]
-    for n, a in enumerate(timed):
-        for b in timed[n + 1:]:
-            if a["day"] != b["day"] or not (a["start"] < b["end"] and b["start"] < a["end"]):
-                continue
-            if (a["section"] != b["section"] and (a["who"] or a["venue"])
-                    and all(key(a[f]) == key(b[f]) for f in ("title", "start", "end", "venue"))
-                    and a["who"] == b["who"]):
-                continue  # one joint class
-            if a["section"] == b["section"] or not a["section"] or not b["section"]:
-                found.add(("section", a["id"], b["id"]))
-            if set(a["who"]) & set(b["who"]):
-                found.add(("teacher", a["id"], b["id"]))
-            if a["venue"] and key(a["venue"]) == key(b["venue"]):
-                found.add(("room", a["id"], b["id"]))
+    found, by_day = set(), defaultdict(list)
+    for r in rows:
+        if valid(r):
+            by_day[r["day"]].append(r)
+    for timed in by_day.values():
+        for n, a in enumerate(timed):
+            for b in timed[n + 1:]:
+                if not (a["start"] < b["end"] and b["start"] < a["end"]):
+                    continue
+                if (a["section"] != b["section"] and (a["who"] or a["venue"])
+                        and all(key(a[f]) == key(b[f]) for f in ("title", "start", "end", "venue"))
+                        and a["who"] == b["who"]):
+                    continue  # one joint class
+                if a["section"] == b["section"] or not a["section"] or not b["section"]:
+                    found.add(("section", a["id"], b["id"]))
+                if set(a["who"]) & set(b["who"]):
+                    found.add(("teacher", a["id"], b["id"]))
+                if a["venue"] and key(a["venue"]) == key(b["venue"]):
+                    found.add(("room", a["id"], b["id"]))
     return found
 
 
@@ -309,7 +315,9 @@ def _free_block(ops, sessions, rows):
         if any(_blocked(block, s, s["day"], s["s"], s["e"], s["room"]) for s in sessions if not s["fixed"]):
             return None
     block = ops[0]
-    who = block["faculty"] or block["room"] or block["subject"] or (f"Section {block['section']}" if block["section"] else "")
+    who = (block["faculty"] or block["room"] or block["subject"]
+           or (f"Section {block['section']}" if block["section"] else "")
+           or (f"Year {block['year']}" if block.get("year") else ""))
     when = f" on {_and(block['avoid_days'])}" if block["avoid_days"] else " at that time"
     message = f"{who or 'The timetable'} has no classes{when}, so nothing needs to change."
     if block["faculty"]:
@@ -323,9 +331,56 @@ def _year(section):
     return section[0] if re.match(r"\d-", section or "") else ""
 
 
-def plan(entries, ops):
+def _in_year(sections, year):
+    return not year or any(_year(x) == year for x in sections)
+
+
+TEACHER_FIELDS = ("faculty", "other_faculty", "new_faculty")
+
+
+def one_teacher(rows, ops):
+    """One spelling per teacher across every year, including the spelling the request used.
+    Without this, a one-day absence can miss a teacher written differently on that day."""
+    asked = [o[f] for o in ops for f in TEACHER_FIELDS if o.get(f)]
+    same = identities([p for r in rows for p in people(r["faculty"])] + asked)
+    for r in rows:
+        r["who"] = tuple(sorted({same[p] for p in people(r["faculty"])}))
+    return same, [{**o, **{f: same[o[f]] for f in TEACHER_FIELDS if o.get(f)}} for o in ops]
+
+
+def plan(entries, ops, outside=()):
+    """Tries to solve it inside the years that were asked about. Other years move only if that fails."""
+    freeze = {"on": True}
+    result = _plan(entries, ops, outside, freeze)
+    # Running out of time does not prove that another year has to move.
+    if freeze.get("used") and not freeze.get("timed_out") and result["status"] in ("impossible", "no_change"):
+        result = _plan(entries, ops, outside, {"on": False})
+    return result
+
+
+def _plan(entries, ops, outside, freeze):
     rows = rows_from(entries)
-    alias = identities(p for r in rows for p in people(r["faculty"]))
+    alias = identities([p for r in rows for p in people(r["faculty"])]
+                       + [p for b in outside for p in people(b.get("faculty"))]
+                       + [o[f] for o in ops for f in TEACHER_FIELDS if o.get(f)])
+    same_person, ops = one_teacher(rows, ops)
+    away = [(b["day"], to_min(b["start"]), to_min(b["end"]), {alias.get(p, p) for p in people(b.get("faculty"))},
+             key(_clean(b.get("venue"))), b.get("dept") or "another department") for b in outside]
+    outside_why = []
+
+    def free_outside(s, day, start, room):
+        """Is this teacher and room free of the other departments at this time?"""
+        old = s["orig"]
+        if old and (day, start) == (old["day"], old["s"]) and key(room) == key(old["room"]) and s["who"] == old["who"]:
+            return True  # where it already is
+        mine = {alias.get(p, p) for p in s["who"]}
+        for d, a, z, names, theirs, dept in away:
+            if d == day and start < z and a < start + s["e"] - s["s"] and (mine & names or (room and key(room) == theirs)):
+                what = f"{_and(sorted(mine & names))} is teaching" if mine & names else f"{room} is in use"
+                outside_why.append(f"{day} {to_hhmm(start)}: {what} in {dept} then.")
+                return False
+        return True
+
     sessions, sections, usual = _sessions(rows)
     if not sessions:
         return reply("impossible", "This timetable has no classes with a day, start time and end time yet.")
@@ -340,6 +395,7 @@ def plan(entries, ops):
         if kind == "block" and op["drop"]:
             gone = {i for i, s in enumerate(sessions)
                     if s["orig"] and not s["fixed"] and (not op["section"] or s["sections"] <= {op["section"]})
+                    and (not op.get("year") or all(_year(x) == op["year"] for x in s["sections"]))
                     and _blocked(op, s, s["day"], s["s"], s["e"], s["room"])}
             removed |= gone
             targets |= gone
@@ -351,10 +407,13 @@ def plan(entries, ops):
             title = op["new_subject"] or op["subject"]
             if not title:
                 return reply("ask", "Which subject should I add?")
-            if not op["section"] and len(sections) > 1:
+            choices = [x for x in sections if _in_year([x], op.get("year"))] or sections
+            if not op["section"] and len(choices) > 1:
                 return reply("ask", "Which section is this new class for?",
-                             options=[_choice(ops, index, f"Section {x}", section=x) for x in sections])
-            section = op["section"] or sections[0]
+                             options=[_choice(ops, index, f"Section {x}", section=x) for x in choices])
+            section = op["section"] or choices[0]
+            if any(r.get("locked") and r["section"] == section for r in rows):
+                return reply("impossible", f"Section {section} belongs to a year you can't change here.")
             same = [s for s in sessions if key(s["title"]) == key(title)]
             like = next((s for s in same if section in s["sections"]), same[0] if same else None)
             minutes = op["minutes"] or (like["e"] - like["s"] if like else usual)
@@ -362,7 +421,7 @@ def plan(entries, ops):
             for _ in range(max(1, min(op["count"], 10))):
                 i = len(sessions)
                 sessions.append({"rows": [], "title": title, "sections": {section}, "day": "", "s": 0, "e": minutes,
-                                 "faculty": faculty, "who": tuple(alias.get(p, p) for p in people(faculty)),
+                                 "faculty": faculty, "who": tuple(same_person.get(p, p) for p in people(faculty)),
                                  "room": op["new_room"] or op["room"] or (like["room"] if like else ""),
                                  "fixed": False, "lab": bool(like and like["lab"]), "orig": None})
                 rules[i].append(lambda d, t, e, r, op=op: _fits(op, d, t, e, r))
@@ -381,9 +440,10 @@ def plan(entries, ops):
             def members(subject, section):
                 return [i for i, s in enumerate(sessions) if s["orig"] and not s["fixed"]
                         and (not subject or key(s["title"]) == key(subject))
-                        and (not section or section in s["sections"])
+                        and (not section or section in s["sections"]) and _in_year(s["sections"], op.get("year"))
                         and (not op["faculty"] or op["faculty"] in s["who"])]
-            scope = [op["section"]] if op["section"] else ([""] if op["faculty"] else sections)
+            scope = [op["section"]] if op["section"] else (
+                [""] if op["faculty"] else [x for x in sections if _in_year([x], op.get("year"))])
             groups = [(members(op["subject"], x), members(op["other_subject"], x) if kind == "separate" else [])
                       for x in scope]
             if kind == "separate" and not (op["subject"] and op["other_subject"] and any(a and b for a, b in groups)):
@@ -413,7 +473,7 @@ def plan(entries, ops):
                 s["title"] = op["new_subject"] or s["title"]
                 if op["new_faculty"]:
                     s["faculty"] = op["new_faculty"]
-                    s["who"] = tuple(sorted({alias.get(p, p) for p in people(op["new_faculty"])}))
+                    s["who"] = tuple(sorted({same_person.get(p, p) for p in people(op["new_faculty"])}))
                 if kind != "move":
                     continue
                 rules[i].append(lambda d, t, e, r, op=op: _fits(op, d, t, e, r))
@@ -425,9 +485,46 @@ def plan(entries, ops):
         else:
             return reply("ask", "I'm not sure what to change. Tell me which class, teacher or room, and what should happen.")
 
-    if blocks and len(blocks) == len(ops):
+    def hit_by_block(s):
+        return any(_blocked(b, s, s["day"], s["s"], s["e"], s["room"]) for b in blocks)
+
+    # Classes of years this person may not edit that the request touches: they stay, and we say so.
+    held = [s for s in sessions if any(r.get("locked") for r in s["rows"]) and hit_by_block(s)]
+    direct = set(targets) | {i for i, s in enumerate(sessions) if s["orig"] and not s["fixed"] and hit_by_block(s)}
+    held_note = ""
+    if held:
+        where = _and(sorted({f"Section {_secs(s)}" for s in held if _secs(s)})) or "some classes"
+        held_note = (f"{where} is also affected but can't be changed here, so it stays as it is. "
+                     "Ask the coordinator of that year to change it.")
+        if not direct and all(o["kind"] == "block" for o in ops):
+            return reply("impossible", held_note)
+
+    asked_years = {_year(x) for i in direct for x in sessions[i]["sections"]}
+    asked_years |= {o.get("year") or _year(o["section"]) for o in ops} - {""}
+
+    def apart(i):
+        return bool(asked_years) and not {_year(x) for x in sessions[i]["sections"]} & asked_years
+
+    # An absent teacher: say which years are covered, and where else they are booked.
+    cover, elsewhere = "", []
+    for o in ops:
+        if o["kind"] != "block" or not o["faculty"]:
+            continue
+        name = o["faculty"]
+        years = sorted({_year(x) for s in sessions if s["orig"] and not s["fixed"]
+                        and _blocked(o, s, s["day"], s["s"], s["e"], s["room"]) for x in s["sections"]} - {""})
+        if len(years) > 1:
+            cover += f"This covers {name}'s classes in Years {_and(years)}. "
+        depts = sorted({dept for day, a, z, names, _, dept in away
+                        if alias.get(name, name) in names and _banned(o, day, a, z)})
+        if depts:
+            elsewhere.append(f"{name} also teaches in {_and(depts)} at that time. This change doesn't cover "
+                             "those classes, so please tell them too.")
+
+    if blocks and len(blocks) == len(ops) and not held:
         nothing = _free_block(blocks, sessions, rows)
         if nothing:
+            nothing["notes"] = elsewhere
             return nothing
 
     used = {s["day"] for s in sessions if s["orig"]}
@@ -455,6 +552,10 @@ def plan(entries, ops):
         if s["fixed"]:
             cands[i] = [(s["day"], s["s"], s["room"])]
             continue
+        if freeze["on"] and s["orig"] and i not in direct and apart(i):
+            # Another year: keep it exactly where it is, so it never enters the search.
+            cands[i], freeze["used"] = [(s["orig"]["day"], s["orig"]["s"], s["room"])], True
+            continue
         spots = {(d, t) for d in days for t in starts if t + length in ends
                  and all(t in year_starts[_year(x)] and any(a <= t and t + length <= z for a, z in teaching[x])
                          for x in s["sections"])}
@@ -470,7 +571,8 @@ def plan(entries, ops):
                              if o["orig"] and o["lab"] == s["lab"] and o["orig"]["room"]} - {s["room"]})
         cands[i] = [(d, t, r) for d, t in sorted(spots, key=lambda p: (WEEK.index(p[0]), p[1])) for r in rooms
                     if all(rule(d, t, t + length, r) for rule in rules[i])
-                    and not any(_blocked(b, s, d, t, t + length, r) for b in blocks)]
+                    and not any(_blocked(b, s, d, t, t + length, r) for b in blocks)
+                    and free_outside(s, d, t, r)]
         if not cands[i]:
             low = next((o["to_start"] or o["earliest"] for o in ops if o["to_start"] or o["earliest"]), "")
             high = next((o["latest_end"] for o in ops if o["latest_end"]), "")
@@ -484,7 +586,8 @@ def plan(entries, ops):
                 why = f"{s['title']} ({_long(length)}) does not fit into the other class's time."
             else:
                 why = f"Every time that could hold {s['title']} ({_long(length)}) is ruled out by what you asked."
-            return reply("impossible", "That isn't possible.", reasons=[why], options=[] if too_long else other_days)
+            return reply("impossible", "That isn't possible.", reasons=[why, *dict.fromkeys(outside_why)][:5],
+                         options=[] if too_long else other_days)
 
     model = cp_model.CpModel()
     x = {(i, c): model.new_bool_var(f"x{i}_{n}") for i, cs in cands.items() for n, c in enumerate(cs)}
@@ -496,6 +599,8 @@ def plan(entries, ops):
             for res in _resources(s, old["room"], old["who"]):
                 load.update((res, old["day"], a) for a, b in zip(edges, edges[1:]) if old["s"] <= a and b <= s["e"])
     cost, differs = [], {}
+    placed = Counter((o["day"], key(o["title"]), x) for j, o in enumerate(sessions)
+                     if o["orig"] and j not in removed for x in o["sections"])
     for i, cs in cands.items():
         s = sessions[i]
         length = s["e"] - s["s"]
@@ -509,13 +614,14 @@ def plan(entries, ops):
                 for a, b in zip(edges, edges[1:]):
                     if t <= a and b <= t + length:
                         cells[res, day, a].append((x[i, c], stays))
-            twice = any(j != i and j not in removed and o["orig"] and o["day"] == day
-                        and key(o["title"]) == key(s["title"]) and o["sections"] & s["sections"]
-                        for j, o in enumerate(sessions))
+            mine = int(bool(old) and s["day"] == day)
+            twice = any(placed[day, key(s["title"]), x] > mine for x in s["sections"])
             if not old:
                 cost.append((t // 10 + 500 * twice) * x[i, c])
             elif differs[i, c]:
                 weight = (1000 if i in targets else 1500) + 300 * (day != old["day"]) + abs(t - old["s"]) // 10
+                if i not in direct and apart(i):
+                    weight += 1_000_000  # another year moves only when nothing else works
                 cost.append((weight + 200 * (key(room) != key(s["room"])) + 500 * twice) * x[i, c])
     for cell, items in cells.items():
         if load[cell] >= 2:  # already double-booked before this request: just don't add to it
@@ -543,21 +649,24 @@ def plan(entries, ops):
                             model.add(sum(first) + sum(second) <= 1)
 
     model.minimize(sum(cost))
+    for k, v in x.items():
+        model.add_hint(v, int(not differs[k]))  # start the search from today's timetable
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = 8
-    solver.parameters.num_workers = min(8, os.cpu_count() or 4)
+    solver.parameters.num_workers = int(os.getenv("SOLVER_WORKERS") or min(8, os.cpu_count() or 4))
     before, plans, seen = _clashes(rows), [], []
     for attempt in range(3):
         status = solver.solve(model)
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             if attempt == 0 and status != cp_model.INFEASIBLE:
+                freeze["timed_out"] = True
                 return reply("impossible", "I couldn't finish working this out in time. Try changing fewer classes at once.")
             break
         chosen = {i: c for (i, c), v in x.items() if solver.value(v)}
         changes, items = [], []
         for i, s in enumerate(sessions):
-            why = "you asked" if i in targets else "moved to make room"
+            why = "you asked" if i in direct else "moved to make room"
             base = {"title": s["title"], "section": _secs(s), "why": why}
             if i in removed:
                 changes += [{"id": r["id"], "section": r["section"], "from": _snap(r), "to": None} for r in s["rows"]]
@@ -595,7 +704,7 @@ def plan(entries, ops):
             break
 
         # Independent check of the finished timetable, not of the solver's variables.
-        after = _apply(rows, changes, alias)
+        after = _apply(rows, changes, same_person)
         by_id = {r["id"]: r for r in after}
         lab_ids = {r["id"] for s in sessions if s["lab"] for r in s["rows"]}
         broken = bool(_clashes(after) - before)
@@ -616,7 +725,8 @@ def plan(entries, ops):
         broken = broken or any(
             _blocked(b, {**r, "sections": {r["section"]}, "lab": r["id"] in lab_ids}, r["day"],
                      to_min(r["start"]), to_min(r["end"]), r["venue"])
-            for b in blocks for r in after if valid(r) and not (BREAK.search(r["title"]) and not r["who"]))
+            for b in blocks for r in after
+            if valid(r) and not r.get("locked") and not (BREAK.search(r["title"]) and not r["who"]))
         where = lambda i: next((by_id[r["id"]]["day"] for r in sessions[i]["rows"] if r["id"] in by_id), None)
         for kind, count, groups in day_rules:
             for a, b in groups:
@@ -630,19 +740,20 @@ def plan(entries, ops):
         items.sort(key=lambda item: item["why"] != "you asked")
         if items not in seen:
             seen.append(items)
-            plans.append({"changes": changes, "items": items,
+            others = {_year(c["section"]) for c in changes} - asked_years - {""} if asked_years else set()
+            plans.append({"changes": changes, "items": items, "other_years": sorted(others),
                           "moved_others": sum(item["why"] != "you asked" for item in items)})
         moved = [x[i, c] for i, c in chosen.items() if differs[i, c]]
         if not moved:
             break
         model.add(sum(moved) <= len(moved) - 1)  # ask for a genuinely different option
 
-    notes = []
+    notes = ([held_note] if held_note else []) + elsewhere
     if before:
         notes.append(f"Your current timetable already has {len(before)} double-booking(s), for example one teacher "
                      "in two places at once. This change does not add any.")
     if plans:
-        return reply("ready", "Here is what would change. Nothing is saved until you press Apply.",
+        return reply("ready", cover + "Here is what would change. Nothing is saved until you press Apply.",
                      plans=plans, notes=notes)
     if status != cp_model.INFEASIBLE:
         return reply("no_change", "Your timetable is already like that, so nothing needs to change.", notes=notes)
@@ -671,8 +782,9 @@ def plan(entries, ops):
                         busy = {"section": "that section", "teacher": name, "room": "that room"}[kind]
                         reasons.append(f"{day} {to_hhmm(t)}: {busy} already has {o['title']}.")
                         break
+    reasons += list(dict.fromkeys(outside_why))[:2]
     full = [x for x in sections
-            if sum(z - a for a, z in teaching[x]) * len(used)
+            if x in teaching and sum(z - a for a, z in teaching[x]) * len(used)
             - sum(s["e"] - s["s"] for s in sessions if s["orig"] and not s["fixed"] and x in s["sections"]) < usual]
     if full:
         who = f"Section {_and(full)}" if full[0] else "this class"
@@ -768,7 +880,7 @@ def _with_changes(entries, changes, day, n):
     return out
 
 
-def plan_for_date(entries, ops, on, today, saved):
+def plan_for_date(entries, ops, on, today, saved, outside=()):
     """Only that date's classes can be rearranged; the weekly timetable is not touched."""
     try:
         when = date.fromisoformat(on)
@@ -788,7 +900,7 @@ def plan_for_date(entries, ops, on, today, saved):
         return reply("no_change", f"There are no classes on {label}, so nothing needs to change.")
     ops = [{**o, "day": "" if o["kind"] == "block" else day, "other_day": day if o["other_day"] else "",
             "to_days": [], "avoid_days": [day] if o["kind"] == "block" else []} for o in ops]
-    result = plan(todays, ops)
+    result = plan(todays, ops, outside)
     result["date"] = on
     result["reasons"] = [r.replace("The week is completely full", "That day is completely full") for r in result["reasons"]]
     if result["status"] == "impossible" and len(ops) == 1 and ops[0]["kind"] == "block" and not ops[0]["drop"]:
@@ -797,7 +909,7 @@ def plan_for_date(entries, ops, on, today, saved):
     return result
 
 
-def answer(entries, op):
+def answer(entries, op, outside=()):
     """Questions are answered from the timetable itself, so nothing can be made up."""
     rows = rows_from(entries)
     sessions, sections, usual = _sessions(rows)
@@ -814,15 +926,24 @@ def answer(entries, op):
     if not (op["faculty"] or op["room"] or section or len(sections) == 1):
         return reply("ask", "Free time for whom? Name a teacher, a section or a room.")
     name = op["faculty"] or op["room"] or (f"Section {section}" if section else "The class")
-    periods = sorted({(to_min(r["start"]), to_min(r["end"])) for r in rows
-                      if valid(r) and to_min(r["end"]) - to_min(r["start"]) == usual})
+    # Years can run on different timings, so list the periods of the years being asked about.
+    asked = {_year(x) for s in sessions if (section and section in s["sections"])
+             or (op["faculty"] and op["faculty"] in s["who"]) for x in s["sections"]}
+    pool = [r for r in rows if valid(r) and (not asked or _year(r["section"]) in asked)]
+    size = Counter(to_min(r["end"]) - to_min(r["start"]) for r in pool).most_common(1)[0][0] if pool else usual
+    periods = sorted({(to_min(r["start"]), to_min(r["end"])) for r in pool
+                      if to_min(r["end"]) - to_min(r["start"]) == size})
+    alias = identities([p for s in sessions for p in s["who"]] + [p for b in outside for p in people(b.get("faculty"))])
+    away = [b for b in outside
+            if (op["faculty"] and alias.get(op["faculty"]) in {alias.get(p) for p in people(b.get("faculty"))})
+            or (op["room"] and key(b.get("venue")) == key(op["room"]))]
     lines = []
     for day in [d for d in WEEK if any(s["day"] == d for s in sessions) and op["day"] in ("", d)]:
         busy = [s for s in sessions if s["day"] == day
                 and (not op["faculty"] or op["faculty"] in s["who"])
                 and (not op["room"] or key(s["room"]) == key(op["room"]))
                 and (not section or section in s["sections"])]
-        free = [f"{to_hhmm(a)}\u2013{to_hhmm(z)}" for a, z in periods if not any(s["s"] < z and a < s["e"] for s in busy)]
+        free = [f"{to_hhmm(a)}\u2013{to_hhmm(z)}" for a, z in periods if not any(s["s"] < z and a < s["e"] for s in busy)
+                and not any(b["day"] == day and to_min(b["start"]) < z and a < to_min(b["end"]) for b in away)]
         lines.append(f"{day}: {', '.join(free) or 'no free period'}")
     return reply("answer", f"{name} is free at these times.", lines=lines)
-

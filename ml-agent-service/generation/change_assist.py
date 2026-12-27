@@ -3,6 +3,8 @@ import re
 from collections import Counter
 from datetime import date as Date
 
+from .change_engine import TEACHER_FIELDS, identities
+
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 OTHER = r"(?:another|different|other|alternate|alternative|available|free)\s+(?:(?:available|free)\s+)?"
 NOT_TIME = r"(?!\s*(?:period|slot|block|hour|session|time|day))"
@@ -41,9 +43,13 @@ def tag(entry, name):
     return ""
 
 
+def _clock(value):
+    return str(value).zfill(5) if value else ""  # "9:00" must sort before "10:40"
+
+
 def read(entries):
     return [{"title": e.get("title") or "", "day": e.get("weekday") or "",
-             "start": e.get("startTime") or "", "end": e.get("endTime") or "", "room": e.get("venue") or "",
+             "start": _clock(e.get("startTime")), "end": _clock(e.get("endTime")), "room": e.get("venue") or "",
              "teachers": [t for t in re.split(r"\s*(?:,|&|/)\s*", tag(e, "faculty")) if t],
              "sections": [s.strip().upper() for s in tag(e, "section").split(",") if s.strip()],
              "locked": tag(e, "locked") == "yes"}
@@ -88,6 +94,9 @@ def narrow(rows, op, side="", date=""):
     found = [r for r in rows if not section or section in r["sections"]]
     if not found:
         return [], f"There is no Section {section} in this timetable."
+    year = str(op.get("year") or "")
+    if year and not section:
+        found, who = [r for r in found if any(s.startswith(year + "-") for s in r["sections"])], f"Year {year}"
     subject = get("subject")
     lab_only = op.get("lab_only") and not side
     if subject:
@@ -151,7 +160,7 @@ def fix_limit(op, text, rows):
     return None
 
 
-def fill(op, text, rows, date):
+def fill(op, text, rows, date, away=()):
     """Completes the operation in place. Returns (reply to send instead, note to show)."""
     kind = op.get("kind")
     if op.get("to_days"):
@@ -200,7 +209,7 @@ def fill(op, text, rows, date):
         current = {person(t) for row in targets for t in row["teachers"]}
         everyone = {person(t): t for row in rows for t in row["teachers"]}
         free = sorted(name for key, name in everyone.items()
-                      if key not in current and not busy(rows, targets, name, lambda r: r["teachers"], person))
+                      if key not in current and not busy([*rows, *away], targets, name, lambda r: r["teachers"], person))
         subjects = {norm(row["title"]) for row in targets}
         know = [n for n in free if any(norm(r["title"]) in subjects and person(n) in map(person, r["teachers"]) for r in rows)]
         if not free:
@@ -220,7 +229,7 @@ def fill(op, text, rows, date):
     current = {norm(row["room"]) for row in targets}
     pool = {r["room"] for r in rows if r["room"] and is_lab(r["title"]) == lab}
     free = sorted(v for v in pool
-                  if norm(v) not in current and not busy(rows, targets, v, lambda r: [r["room"]], norm))
+                  if norm(v) not in current and not busy([*rows, *away], targets, v, lambda r: [r["room"]], norm))
     if not free:
         return stop("impossible", f"No other {word} in this timetable is free at the time of {label(op)}.{one_day} "
                                   f"If there is another {word}, name it: 'Change the room of {label(op)} to <name>'."), ""
@@ -232,15 +241,31 @@ def fill(op, text, rows, date):
     return None, f"I picked {free[0]} because it is free then.{also}"
 
 
-def smart(text, ops, entries, run, date=""):
+def _merge_names(rows, away, ops):
+    """"Mrs.aparna" in one year and "Mrs.M.Aparna" in another must count as one busy person."""
+    named = [o[f] for o in ops for f in TEACHER_FIELDS if o.get(f)]
+    mine = [t for r in rows for t in r["teachers"]] + named
+    same = identities(mine)
+    wide = identities(mine + [t for r in away for t in r["teachers"]])
+    back = {wide[name]: same[name] for name in same}
+    for r in rows:
+        r["teachers"] = [same[t] for t in r["teachers"]]
+    for r in away:
+        r["teachers"] = [back.get(wide[t], t) for t in r["teachers"]]
+    return [{**o, **{f: same[o[f]] for f in TEACHER_FIELDS if o.get(f)}} for o in ops]
+
+
+def smart(text, ops, entries, run, date="", outside=()):
     rows = read(entries)
+    away = read([{"weekday": b["day"], "startTime": b["start"], "endTime": b["end"], "venue": b.get("venue"),
+                  "metadata": [f"faculty: {b.get('faculty') or ''}"]} for b in outside])
     question = year_question(text, rows)
     if question:
         return question
-    ops = [dict(op) for op in ops]
+    ops = _merge_names(rows, away, ops)
     notes = []
     for op in ops:
-        instead, note = fill(op, text, rows, date)
+        instead, note = fill(op, text, rows, date, away)
         if instead:
             return instead
         if note:
@@ -249,8 +274,8 @@ def smart(text, ops, entries, run, date=""):
         if op.get("kind") in ("move", "cancel", "change", "swap"):
             targets, _ = narrow(rows, op, date=date)
             if targets and all(t["locked"] for t in targets):
-                return stop("impossible", "That class belongs to a year that is already saved. "
-                                      "Change it after saving, using Ask MARSHAL.")
+                return stop("impossible", "That class belongs to a year you can't change here. "
+                                      "Its coordinator can change it, or change it after saving.")
 
     result = run(ops)
     message, status = result.get("message") or "", result.get("status")
