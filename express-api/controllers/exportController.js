@@ -1,5 +1,6 @@
 const ExcelJS = require('exceljs');
 const college = require('../services/college');
+const DayChange = require('../models/DayChange');
 
 const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const escape = (v) => String(v).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -48,6 +49,20 @@ function views(entries, title) {
   return { classes, teachers };
 }
 
+const sentence = (i) => {
+  const what = i.kind === 'removed' ? `${i.title} on ${i.from} is cancelled`
+    : i.kind === 'added' ? `${i.title} added on ${i.to}`
+      : i.kind === 'moved' ? `${i.title} moved from ${i.from} to ${i.to}`
+        : `${i.title} on ${i.to || i.from}`;
+  return [what, ...[].concat(i.detail || [])].join(' \u00b7 ');
+};
+
+// The weekly grid stays as it is; changes for particular dates are listed after it, oldest first.
+async function comingChanges(scheduleId, from) {
+  const saved = await DayChange.find({ scheduleId, date: { $gte: from } }).sort({ date: 1, _id: 1 }).lean();
+  return saved.flatMap((d) => d.items.map((i) => [d.date, i.section || '', sentence(i)]));
+}
+
 function addTable(sheet, view) {
   sheet.addRow([view.name]).font = { bold: true, size: 14 };
   const header = sheet.addRow(['Day', ...view.head]);
@@ -73,15 +88,18 @@ function addTable(sheet, view) {
   sheet.addRow([]);
 }
 
-function html(title, list) {
+function html(title, list, changes) {
   const tables = list.map((v) => `<section><h2>${escape(title)} · ${escape(v.name)}</h2><table><tr><th>Day</th>${v.head.map((h) => `<th>${escape(h)}</th>`).join('')}</tr>${
     v.rows.map((r) => `<tr><th>${r.day}</th>${r.cells.map((c) => `<td colspan="${c.span}">${escape(c.text).replace(/\n/g, '<br>')}</td>`).join('')}</tr>`).join('')
   }</table></section>`).join('');
+  const later = changes.length ? `<section><h2>${escape(title)} · Changes for particular dates</h2><table class="notes"><tr><th>Date</th><th>Section</th><th>Change</th></tr>${
+    changes.map((row) => `<tr>${row.map((v) => `<td>${escape(v)}</td>`).join('')}</tr>`).join('')}</table></section>` : '';
   return `<!doctype html><meta charset="utf-8"><title>${escape(title)}</title><style>
 @page{size:A4 landscape;margin:10mm}body{font:11px system-ui,sans-serif;margin:0;color:#111}
 section{break-after:page}section:last-child{break-after:auto}h2{font-size:15px;margin:0 0 8px}
 table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #444;padding:4px;text-align:center;overflow-wrap:anywhere}
-th{background:#fce8b2;-webkit-print-color-adjust:exact;print-color-adjust:exact}</style>${tables}`;
+th{background:#fce8b2;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.notes{table-layout:auto}.notes td{text-align:left}</style>${tables}${later}`;
 }
 
 async function download(req, res, next) {
@@ -90,9 +108,11 @@ async function download(req, res, next) {
     if (!entries.length) return res.status(404).json({ error: 'There are no classes to download yet.' });
     const title = req.schedule.name;
     const { classes, teachers } = views(entries, title);
+    const today = /^\d{4}-\d{2}-\d{2}$/.test(req.query.today) ? req.query.today : new Date().toISOString().slice(0, 10);
+    const changes = await comingChanges(req.schedule._id, today);
 
     if (req.query.format === 'print') {
-      return res.type('html').send(html(title, req.query.who === 'teachers' ? teachers : classes));
+      return res.type('html').send(html(title, req.query.who === 'teachers' ? teachers : classes, changes));
     }
     const book = new ExcelJS.Workbook();
     const used = new Set();
@@ -109,6 +129,13 @@ async function download(req, res, next) {
     if (teachers.length) {
       const sheet = sheetFor('Teachers', Math.max(...teachers.map((t) => t.head.length)) + 1);
       teachers.forEach((v) => addTable(sheet, v));
+    }
+    if (changes.length) {
+      const sheet = sheetFor('One-day changes', 3);
+      sheet.addRows([['Date', 'Section', 'Change'], ...changes]);
+      sheet.getRow(1).font = { bold: true };
+      sheet.getColumn(1).width = 14;
+      sheet.getColumn(3).width = 90;
     }
     res.type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.attachment(`${title.replace(/[^A-Za-z0-9 _.-]/g, '').trim() || 'timetable'}.xlsx`);

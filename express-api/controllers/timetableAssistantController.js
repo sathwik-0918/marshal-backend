@@ -70,13 +70,14 @@ async function message(req, res, next) {
       metadata: college.withinScope(scope, [college.meta(d, 'section')]) ? d.metadata : [...(d.metadata || []), 'locked: yes'],
     }));
     const busy = await college.committedElsewhere(req.schedule);
+    const busyDates = await college.busyByDate(req.schedule, today);
 
     let data;
     try {
       const mlRes = await fetch(`${process.env.ML_SERVICE_URL}/timetable/change`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entries, busy, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
+        body: JSON.stringify({ entries, busy, busy_dates: busyDates, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
         signal: AbortSignal.timeout(90000),
       });
       data = await readML(mlRes);
@@ -155,7 +156,7 @@ async function apply(req, res, next) {
     }
     // Another department may have booked the same teacher or room since the preview.
     const moved = changes.filter((c) => c.to && (!c.from || ['day', 'start', 'venue', 'faculty'].some((f) => c.to[f] !== c.from[f])));
-    const problem = college.clashElsewhere(await college.committedElsewhere(req.schedule), moved.map((c) => college.slot({
+    const problem = college.clashElsewhere(await college.committedElsewhere(req.schedule, date), moved.map((c) => college.slot({
       title: c.to.title, weekday: c.to.day, startTime: c.to.start, endTime: c.to.end, venue: c.to.venue, metadata: [`faculty: ${c.to.faculty}`],
     })));
     if (problem) return res.status(409).json({ error: `${problem} Please ask again.` });

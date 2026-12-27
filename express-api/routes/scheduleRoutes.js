@@ -32,8 +32,8 @@ const bulkImportController = require('../controllers/bulkImportController');
 router.get('/discover', scheduleController.discoverPublicSchedules);
 router.get('/mine', requireAuthentication, scheduleController.listMySchedules);
 router.post('/', requireAuthentication, scheduleController.createSchedule);
-router.post('/from-file/preview', requireAuthentication, upload.single('file'), scheduleFromFileController.previewFromFile);
-router.post('/from-file/preview-document', requireAuthentication, upload.single('file'), scheduleFromFileController.previewFromDocument);
+router.post('/from-file/preview', requireAuthentication, limit(8), upload.single('file'), scheduleFromFileController.previewFromFile);
+router.post('/from-file/preview-document', requireAuthentication, limit(8), upload.single('file'), scheduleFromFileController.previewFromDocument);
 router.post('/from-file/confirm', requireAuthentication, scheduleFromFileController.confirmFromFile);
 // Generation routes - MUST stay above router.use('/:scheduleId', loadSchedule),
 // same as /discover, /mine and /from-file/*. Below that line, "generate" is
@@ -41,13 +41,13 @@ router.post('/from-file/confirm', requireAuthentication, scheduleFromFileControl
 router.get('/generate/departments', requireAuthentication, generateController.departments);
 router.post('/generate/preview', requireAuthentication, limit(6), generateController.previewGeneration);
 router.post('/generate/confirm', requireAuthentication, generateController.confirmGeneration);
-router.post('/generate/refine', requireAuthentication, generateController.refineGeneration);
-router.post('/generate/explain', requireAuthentication, generateController.explainGeneration);
+router.post('/generate/refine', requireAuthentication, limit(10), generateController.refineGeneration);
+router.post('/generate/explain', requireAuthentication, limit(10), generateController.explainGeneration);
 const previewAssist = require('../controllers/previewAssistController');
 router.post('/generate/assist', requireAuthentication, limit(15), previewAssist.assist);
 router.post('/generate/why', requireAuthentication, previewAssist.why);
-router.post('/generate/exam/preview', requireAuthentication, generateExamController.previewExam);
-router.post('/generate/structured/:kind/preview', requireAuthentication, generateStructuredController.previewStructured);
+router.post('/generate/exam/preview', requireAuthentication, limit(6), generateExamController.previewExam);
+router.post('/generate/structured/:kind/preview', requireAuthentication, limit(6), generateStructuredController.previewStructured);
 
 router.use('/:scheduleId', loadSchedule);
 
@@ -93,8 +93,8 @@ router.use('/:scheduleId/activities', activityRoutes);
 
 router.get('/:scheduleId/members', requireAuthentication, requireRole('viewer'), memberController.listMembers);
 router.post('/:scheduleId/members', requireAuthentication, requireRole('manager'), memberController.addMember);
-router.post('/:scheduleId/activities/bulk-import/preview', requireAuthentication, requireRole('manager'), upload.single('file'), bulkImportController.previewImport);
-router.post('/:scheduleId/activities/bulk-import/confirm', requireAuthentication, requireRole('manager'), bulkImportController.confirmImport);
+router.post('/:scheduleId/activities/bulk-import/preview', requireAuthentication, requireRole('manager'), requireWholeTimetable, upload.single('file'), bulkImportController.previewImport);
+router.post('/:scheduleId/activities/bulk-import/confirm', requireAuthentication, requireRole('manager'), requireWholeTimetable, bulkImportController.confirmImport);
 
 router.patch('/:scheduleId/members/:userId', requireAuthentication, requireRole('manager'), memberController.changeMemberRole);
 router.delete('/:scheduleId/members/:userId', requireAuthentication, memberController.removeMember);

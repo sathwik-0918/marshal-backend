@@ -73,11 +73,16 @@ async function confirmGeneration(req, res, next) {
       await Promise.all([ReferenceEntry.deleteMany({ scheduleId: schedule._id }), schedule.deleteOne()]);
       throw err;
     }
+    let warning = '';
     if (Array.isArray(req.body.shareWith) && req.body.shareWith.length) {
-      await link(schedule, req.user._id, req.body.shareWith).catch((err) => console.error('[link]', err.message));
+      await link(schedule, req.user._id, req.body.shareWith).catch((err) => {
+        console.error('[link]', err.message);
+        warning = 'Your timetable was saved, but it could not be connected to the other departments. '
+          + 'Open "Share and departments" on it and tick them there.';
+      });
     }
     await AuditLog.create({ scheduleId: schedule._id, action: 'schedule_generated', performedBy: req.user._id, after: { scheduleId: schedule._id, count: docs.length } });
-    res.status(201).json({ schedule });
+    res.status(201).json({ schedule, warning });
   } catch (err) {
     next(err);
   }

@@ -3,6 +3,18 @@ const Activity = require('../models/Activity');
 const PendingInvite = require('../models/PendingInvite');
 const { addPendingInvite } = require('../services/pendingInvites');
 const { ROLE_RANK } = require('../middleware/scheduleAccess');
+const Person = require('../models/Person');
+const college = require('../services/college');
+
+// A year coordinator may change or remove only students of their own years.
+async function outsideYears(req, userId) {
+  const scope = college.editableYears(req);
+  if (!scope) return false;
+  const user = await User.findById(userId).select('email').lean();
+  const person = user && await Person.findOne({ scheduleId: req.schedule._id, email: user.email.toLowerCase() }).lean();
+  return !(person?.type === 'Student' && college.withinScope(scope, [person.section]));
+}
+const NOT_YOURS = 'You can change or remove only students of the years you coordinate.';
 
 async function listMembers(req, res, next) {
   try {
@@ -76,6 +88,8 @@ async function changeMemberRole(req, res, next) {
       }
     }
 
+    if (await outsideYears(req, targetUserId)) return res.status(403).json({ error: NOT_YOURS });
+
     targetMember.role = role;
     await req.schedule.save();
     res.json({ userId: targetUserId, role });
@@ -103,6 +117,7 @@ async function removeMember(req, res, next) {
       if (['owner', 'manager'].includes(targetMember.role) && requesterRole !== 'owner') {
         return res.status(403).json({ error: 'Only the owner can remove an owner or manager' });
       }
+      if (await outsideYears(req, targetUserId)) return res.status(403).json({ error: NOT_YOURS });
     }
 
     if (targetMember.role === 'owner') {

@@ -191,6 +191,7 @@ def timetable_change(payload: dict):
         asked = f"{previous} {text}"
         changes = [op for op in ops if op["kind"] not in ("show", "free")]
         on = next((op["date"] for op in changes if op["date"]), "")
+        outside = (payload.get("busy_dates") or {}).get(on, outside)  # their one-day changes for that date
         if not changes:
             result = change_engine.answer(entries, ops[0], outside)
         elif not on:

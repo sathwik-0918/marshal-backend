@@ -81,9 +81,7 @@ async function link(schedule, userId, ids, notShared) {
   const skip = new Set(notShared ?? schedule.notShared ?? []);
   fresh.filter((c) => c.kind === 'Room' && !c.lab).forEach((c) => skip.add(c.key));
 
-  schedule.linkedIds = [...kept, ...wanted];
-  schedule.notShared = [...skip];
-  await schedule.save();
+  // The other departments are updated first: if that fails, this one does not show as connected.
   if (wanted.length) {
     const theirs = common(mine, await college.weekly({ $in: wanted }));
     const shared = theirs.filter((c) => !skip.has(c.key)).map((c) => c.key);
@@ -92,6 +90,9 @@ async function link(schedule, userId, ids, notShared) {
     await Schedule.updateMany({ _id: { $in: wanted } }, { $addToSet: { notShared: { $each: [...skip] } } });
   }
   if (removed.length) await Schedule.updateMany({ _id: { $in: removed } }, { $pull: { linkedIds: schedule._id } });
+  schedule.linkedIds = [...kept, ...wanted];
+  schedule.notShared = [...skip];
+  await schedule.save();
 }
 
 async function setLinks(req, res, next) {
