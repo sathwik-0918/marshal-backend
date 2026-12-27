@@ -5,6 +5,7 @@ const AssistantTurn = require('../models/AssistantTurn');
 const DayChange = require('../models/DayChange');
 const { notifyPeople } = require('../services/notify');
 const readML = require('../utils/readML');
+const college = require('../services/college');
 const mongoose = require('mongoose');
 
 const STALE = 'The timetable has changed since this preview. Please ask again.';
@@ -62,17 +63,20 @@ async function message(req, res, next) {
     const today = /^\d{4}-\d{2}-\d{2}$/.test(req.body.today) ? req.body.today : new Date().toLocaleDateString('en-CA');
     const saved = await DayChange.find({ scheduleId: req.schedule._id, date: { $gte: today } }).sort({ _id: 1 }).lean();
     const docs = await ReferenceEntry.find({ scheduleId: req.schedule._id, entryType: 'recurring_weekly' }).lean();
+    const scope = college.editableYears(req);
     const entries = docs.map((d) => ({
       id: String(d._id), title: d.title, weekday: d.weekday, startTime: d.startTime,
-      endTime: d.endTime, venue: d.venue, metadata: d.metadata,
+      endTime: d.endTime, venue: d.venue,
+      metadata: college.withinScope(scope, [college.meta(d, 'section')]) ? d.metadata : [...(d.metadata || []), 'locked: yes'],
     }));
+    const busy = await college.committedElsewhere(req.schedule);
 
     let data;
     try {
       const mlRes = await fetch(`${process.env.ML_SERVICE_URL}/timetable/change`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entries, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
+        body: JSON.stringify({ entries, busy, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
         signal: AbortSignal.timeout(90000),
       });
       data = await readML(mlRes);
@@ -146,6 +150,15 @@ async function apply(req, res, next) {
     if (turn.appliedVersion) return res.status(409).json({ error: 'This change was already applied.' });
     if (turn.version !== req.schedule.currentVersion) return res.status(409).json({ error: STALE });
     const { date } = turn.reply;
+    if (!college.withinScope(college.editableYears(req), changes.map((c) => c.section))) {
+      return res.status(403).json({ error: 'This change touches a year you are not allowed to edit.' });
+    }
+    // Another department may have booked the same teacher or room since the preview.
+    const moved = changes.filter((c) => c.to && (!c.from || ['day', 'start', 'venue', 'faculty'].some((f) => c.to[f] !== c.from[f])));
+    const problem = college.clashElsewhere(await college.committedElsewhere(req.schedule), moved.map((c) => college.slot({
+      title: c.to.title, weekday: c.to.day, startTime: c.to.start, endTime: c.to.end, venue: c.to.venue, metadata: [`faculty: ${c.to.faculty}`],
+    })));
+    if (problem) return res.status(409).json({ error: `${problem} Please ask again.` });
     if (date) {
       if (await DayChange.exists({ scheduleId, date, createdAt: { $gt: turn.readAt } })) {
         return res.status(409).json({ error: STALE });
@@ -210,6 +223,9 @@ async function undo(req, res, next) {
     if (last?.action !== 'timetable_changed' || last.newVersion !== req.schedule.currentVersion) {
       return res.status(409).json({ error: 'There is nothing to undo, or the timetable was edited after your last change.' });
     }
+    if (college.editableYears(req) && String(last.performedBy) !== String(req.user._id)) {
+      return res.status(403).json({ error: 'You can only undo a change that you made yourself.' });
+    }
     const { entries: before, addedIds } = last.before;
     const current = await ReferenceEntry.find({ scheduleId, _id: { $in: [...before.map((d) => d._id), ...addedIds] } }).lean();
     const present = new Set(current.map((d) => String(d._id)));
@@ -250,6 +266,11 @@ async function removeDayChange(req, res, next) {
     const found = await DayChange.findOne({ _id: req.params.changeId, scheduleId });
     // Later changes on that date were built on this one, so they go too.
     if (found) {
+      const scope = college.editableYears(req);
+      const affected = scope && await DayChange.find({ scheduleId, date: found.date, _id: { $gte: found._id } }).lean();
+      if (affected && !college.withinScope(scope, affected.flatMap((d) => d.changes.map((c) => c.section)))) {
+        return res.status(403).json({ error: 'That day also has changes for a year you are not allowed to edit.' });
+      }
       await DayChange.deleteMany({ scheduleId, date: found.date, _id: { $gte: found._id } });
       await notifyMembers(req, 'A one-day change for ' + found.date + ' was removed.');
     }

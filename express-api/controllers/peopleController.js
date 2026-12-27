@@ -4,18 +4,27 @@ const Person = require('../models/Person');
 const PendingInvite = require('../models/PendingInvite');
 const User = require('../models/User');
 const { emailReady, ANY_CASE } = require('../services/notify');
+const college = require('../services/college');
 
 const TYPES = Person.schema.path('type').enumValues;
 const clean = (p) => ({
   name: String(p.name || '').trim().slice(0, 100),
   email: String(p.email || '').trim().toLowerCase(),
   type: TYPES.includes(p.type) ? p.type : 'Student',
-  section: String(p.section || '').replace(/^\s*section\s*/i, '').trim().toUpperCase().slice(0, 10),
+  section: String(p.section || '').replace(/^\s*section\s*/i, '').trim().toUpperCase()
+    .replace(/^([1-4])\s*-?\s*([A-H])$/, '$1-$2').slice(0, 10), // "2a" and "2 A" mean 2-A
 });
 const problem = (p) => {
   if (!p.name) return 'Name is missing';
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.email) ? '' : 'Email is missing or not valid';
 };
+// With several years, "Section A" alone does not say who should be told.
+const needsYear = (p, years) => (years.size && p.type === 'Student' && p.section && !college.yearOf(p.section)
+  ? `Write the section with its year, for example ${[...years].sort()[0]}-${p.section}` : '');
+// A year coordinator looks after the students of their own years only.
+const outsideScope = (scope, list) => scope
+  && list.some((p) => p.type !== 'Student' || !college.withinScope(scope, [p.section]));
+const notYours = (scope) => `You can add, change or remove only students of Year ${scope.join(' and ')}.`;
 const isOwner = (req) => req.schedule.members.some((m) => String(m.userId) === String(req.user._id) && m.role === 'owner');
 
 async function list(req, res, next) {
@@ -37,10 +46,18 @@ async function save(req, res, next) {
     const { people, canManage } = req.body;
     if (!Array.isArray(people) || !people.length || people.length > 2000) return res.status(400).json({ error: 'Add between 1 and 2000 people.' });
     if (canManage && !isOwner(req)) return res.status(403).json({ error: 'Only the owner can let someone manage this timetable.' });
-    const good = [...new Map(people.map(clean).filter((p) => !problem(p)).map((p) => [p.email, p])).values()];
-    if (!good.length) return res.status(400).json({ error: 'Please check the name and email.' });
-
     const scheduleId = req.schedule._id;
+    const years = await college.yearsIn(scheduleId);
+    const checked = people.map(clean);
+    const issue = (p) => problem(p) || needsYear(p, years);
+    const good = [...new Map(checked.filter((p) => !issue(p)).map((p) => [p.email, p])).values()];
+    if (!good.length) return res.status(400).json({ error: checked.map(issue).find(Boolean) });
+
+    const scope = college.editableYears(req);
+    if (scope) {
+      const existing = await Person.find({ scheduleId, email: { $in: good.map((p) => p.email) } }).lean();
+      if (outsideScope(scope, [...good, ...existing])) return res.status(403).json({ error: notYours(scope) });
+    }
     await Person.bulkWrite(good.map((p) => ({ updateOne: { filter: { scheduleId, email: p.email }, update: { $set: p }, upsert: true } })));
 
     // Existing accounts get access now. Others get it when they first sign in.
@@ -97,9 +114,10 @@ async function readFile(req, res, next) {
     const [name, email, section] = ['name', 'mail', 'section'].map((word) => head.findIndex((h) => h.includes(word)));
     if (name < 0 || email < 0) return res.status(400).json({ error: 'The first row must have the headings Name, Email and Section.' });
     if (table.length > 2001) return res.status(400).json({ error: 'Please upload at most 2000 people at a time.' });
+    const years = await college.yearsIn(req.schedule._id);
     const rows = table.slice(1).map(({ n, cells }) => {
       const p = clean({ name: cells[name], email: cells[email], section: cells[section] });
-      return { ...p, row: n, error: problem(p) };
+      return { ...p, row: n, error: problem(p) || needsYear(p, years) };
     });
     res.json({ rows });
   } catch (err) {
@@ -110,6 +128,9 @@ async function readFile(req, res, next) {
 async function remove(req, res, next) {
   try {
     const scheduleId = req.schedule._id;
+    const scope = college.editableYears(req);
+    const found = scope && await Person.findOne({ _id: req.params.personId, scheduleId }).lean();
+    if (found && outsideScope(scope, [found])) return res.status(403).json({ error: notYours(scope) });
     const person = await Person.findOneAndDelete({ _id: req.params.personId, scheduleId });
     if (person) {
       await PendingInvite.deleteOne({ scheduleId, email: person.email, activityIds: { $size: 0 } });

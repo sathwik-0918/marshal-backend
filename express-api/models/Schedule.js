@@ -14,6 +14,7 @@ const memberSchema = new mongoose.Schema(
       enum: ['owner', 'manager', 'stakeholder', 'viewer'],
       default: 'viewer',
     },
+    years: [String], // a manager limited to these years; empty = whole timetable
     joinedAt: {
       type: Date,
       default: Date.now,
@@ -80,6 +81,8 @@ const scheduleSchema = new mongoose.Schema(
       required: true,
     },
     members: [memberSchema],
+    linkedIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Schedule' }], // departments sharing teachers or rooms
+    notShared: [String], // same name, but a different teacher or room
     currentVersion: {
       type: Number,
       default: 1,

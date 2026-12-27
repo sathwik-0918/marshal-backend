@@ -6,19 +6,11 @@ const Person = require('../models/Person');
 const DayChange = require('../models/DayChange');
 const { notifyPeople } = require('../services/notify');
 const readML = require('../utils/readML');
+const college = require('../services/college');
 
-const TITLES = new Set(['mr', 'mrs', 'ms', 'dr', 'prof', 'sir', 'madam', 'miss', 'smt']);
-const meta = (e, name) => (e.metadata || []).map((m) => new RegExp(`^\\s*${name}\\s*:\\s*(.*)`, 'i').exec(m)?.[1]).find(Boolean)?.trim() || '';
-const yearOf = (section) => /^([1-4])-/.exec(section)?.[1] || '';
+const { meta, yearOf, slot, weekly } = college;
 const labelled = (section, year) => (yearOf(section) ? section : `${year}-${section || 'A'}`);
 const withSection = (metadata, section) => [...(metadata || []).filter((m) => !/^\s*section\s*:/i.test(m)), `section: ${section}`];
-const teacherKey = (name) => name.toLowerCase().split(/[\s.]+/).filter((w) => w.length > 1 && !TITLES.has(w)).join(' ') || name.trim().toLowerCase();
-const slot = (e) => ({
-  title: e.title, day: e.weekday, start: String(e.startTime).padStart(5, '0'), end: String(e.endTime).padStart(5, '0'),
-  room: String(e.venue || '').toLowerCase().replace(/\s+/g, ''),
-  teachers: meta(e, 'faculty').split(/[,/&]/).map((n) => n.trim()).filter(Boolean).map(teacherKey),
-});
-const weekly = (scheduleId) => ReferenceEntry.find({ scheduleId, entryType: 'recurring_weekly', startTime: { $ne: null } }).lean();
 const bump = (scheduleId) => Schedule.updateOne({ _id: scheduleId }, { $inc: { currentVersion: 1 } });
 
 async function check(req) {
@@ -37,6 +29,7 @@ async function preview(req, res, next) {
     if (error) return res.status(400).json({ error });
     if (!req.body.requirementText?.trim()) return res.status(400).json({ error: 'Describe the new year first.' });
     const busy = entries.map((e) => ({ day: e.weekday, start: e.startTime, end: e.endTime, venue: e.venue, faculty: meta(e, 'faculty') }));
+    busy.push(...await college.committedElsewhere(req.schedule));
     const mlRes = await fetch(`${process.env.ML_SERVICE_URL}/generate/timetable`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requirement_text: req.body.requirementText, year, busy }),
@@ -87,6 +80,9 @@ async function confirm(req, res, next) {
         && ((mine.room && t.room === mine.room) || mine.teachers.some((n) => t.teachers.includes(n))));
       if (other) return res.status(409).json({ error: `${mine.title} on ${mine.day} at ${mine.start} needs the same teacher or room as ${other.title} in another year. Please generate again.` });
     }
+
+    const problem = college.clashElsewhere(await college.committedElsewhere(req.schedule), docs.map(slot));
+    if (problem) return res.status(409).json({ error: `${problem} Please generate again.` });
 
     try {
       await ReferenceEntry.insertMany(docs);

@@ -61,4 +61,13 @@ function requireRole(minRole) {
   };
 }
 
-module.exports = { loadSchedule, requireReadAccess, requireRole, ROLE_RANK };
+// For actions that change more than one year at once.
+function requireWholeTimetable(req, res, next) {
+  const me = req.schedule.members.find((m) => m.userId.equals(req.user?._id));
+  if (me?.role === 'manager' && me.years?.length) {
+    return res.status(403).json({ error: 'You can edit only some years, so this needs the owner or a full manager.' });
+  }
+  next();
+}
+
+module.exports = { loadSchedule, requireReadAccess, requireRole, requireWholeTimetable, ROLE_RANK };

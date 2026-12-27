@@ -2,9 +2,10 @@ const PendingInvite = require('../models/PendingInvite');
 const Schedule = require('../models/Schedule');
 const Activity = require('../models/Activity');
 
-async function addPendingInvite(scheduleId, email, role, activityId, invitedBy) {
+async function addPendingInvite(scheduleId, email, role, activityId, invitedBy, years) {
   const update = { $setOnInsert: { scheduleId, email: email.toLowerCase().trim(), role, invitedBy } };
   if (activityId) update.$addToSet = { activityIds: activityId };
+  if (years?.length) update.$set = { years };
   return PendingInvite.findOneAndUpdate(
     { scheduleId, email: email.toLowerCase().trim() },
     update,
@@ -29,7 +30,7 @@ async function resolvePendingInvitesForUser(user) {
 
     const alreadyMember = schedule.members.some((m) => m.userId.equals(user._id));
     if (!alreadyMember) {
-      schedule.members.push({ userId: user._id, role: invite.role });
+      schedule.members.push({ userId: user._id, role: invite.role, years: invite.years });
       await schedule.save();
     }
 

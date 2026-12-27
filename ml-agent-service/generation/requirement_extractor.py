@@ -13,7 +13,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # This org allows 8000 tokens per request, input plus reserved output. Output
 # room is computed from the actual input size instead of a fixed max_tokens,
 # so a longer input trades output headroom for input rather than tripping a 413.
-REQUEST_TOKEN_CEILING = 7600
+# Raise LLM_TOKENS_PER_REQUEST on a paid Groq plan to read longer requirements in one go.
+REQUEST_TOKEN_CEILING = int(os.getenv("LLM_TOKENS_PER_REQUEST") or 7600)
 FIXED_OVERHEAD_TOKENS = 1300
 CHARS_PER_TOKEN = 3.0
 MIN_OUTPUT_TOKENS = 2000
@@ -92,7 +93,7 @@ _REPAIR_PROMPT = (
 
 def _make_llm(max_tokens):
     return ChatGroq(
-        api_key=GROQ_API_KEY, model="openai/gpt-oss-120b", temperature=0,
+        api_key=GROQ_API_KEY, model=os.getenv("LLM_MODEL", "openai/gpt-oss-120b"), temperature=0,
         max_tokens=max_tokens, reasoning_effort="low", max_retries=3,
     )
 

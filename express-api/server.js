@@ -9,7 +9,19 @@ const { clerkAuth } = require('./middleware/auth');
 const errorHandler = require('./middleware/errorHandler');
 const routes = require('./routes');
 
+// The ML service accepts calls only with this key, when one is set.
+if (process.env.ML_SHARED_KEY) {
+  const send = global.fetch;
+  global.fetch = (url, options = {}) => {
+    if (!String(url).startsWith(process.env.ML_SERVICE_URL)) return send(url, options);
+    const headers = new Headers(options.headers);
+    headers.set('x-ml-key', process.env.ML_SHARED_KEY);
+    return send(url, { ...options, headers });
+  };
+}
+
 const app = express();
+app.set('trust proxy', 1); // hosted behind a proxy, so req.ip is the visitor
 connectDB();
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN, credentials: true }));

@@ -9,6 +9,7 @@ const pendingInviteSchema = new mongoose.Schema(
     // schedule-level invite (added via the People panel, not bulk import).
     activityIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Activity' }],
     invitedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    years: [String], // a coordinator limited to these years from their first sign-in
   },
   { timestamps: true }
 );

@@ -154,13 +154,13 @@ def _other_years_check(spec, periods):
         if total > free:
             return {"feasible": False, "message": (
                 f"{name} is needed for {total} periods but is free for only {free}, because of classes in "
-                f"other years. Give some of these classes to another {kind}.")}
+                f"other years or departments. Give some of these classes to another {kind}.")}
     return {"feasible": True}
 
 
 def for_year(spec, year, busy):
     """Labels sections like 2-A and records when other years use each teacher and room."""
-    sessions = [s.model_copy(update={"section": f"{year}-{s.section or 'A'}"}) for s in spec.sessions]
+    sessions = [s.model_copy(update={"section": f"{year}-{s.section or 'A'}"}) for s in spec.sessions] if year else spec.sessions
     taken = []
     for b in busy:
         users = [("teacher", _faculty_key(n)) for n in re.split(r"[,/&]", b.get("faculty") or "") if n.strip()]
@@ -169,7 +169,7 @@ def for_year(spec, year, busy):
                    "end": _hhmm_to_min(b["end"])} for k, v in users if v]
     keys = {t["key"] for t in taken if t["kind"] == "teacher"}
     shared = sorted({f for s in sessions for f in s.faculty if _faculty_key(f) in keys})
-    notes = [f"Also teaching other years, so their times are kept clear: {', '.join(shared)}."] if shared else []
+    notes = [f"Also teaching elsewhere, so those times are kept clear: {', '.join(shared)}."] if shared else []
     return spec.model_copy(update={"sessions": sessions, "busy": taken}), notes
 
 

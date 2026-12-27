@@ -25,17 +25,24 @@ async function addMember(req, res, next) {
       return res.status(403).json({ error: 'Only the owner can grant owner or manager access' });
     }
 
+    const years = role === 'manager'
+      ? [].concat(req.body.years || []).map(String).filter((y) => /^[1-4]$/.test(y)) : [];
     const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
 
     if (existingUser) {
-      const alreadyMember = req.schedule.members.some((m) => m.userId.equals(existingUser._id));
-      if (alreadyMember) return res.status(409).json({ error: 'Already a member of this schedule' });
-      req.schedule.members.push({ userId: existingUser._id, role });
+      const member = req.schedule.members.find((m) => m.userId.equals(existingUser._id));
+      if (member) {
+        // A teacher already on the timetable can be made a year coordinator.
+        if (role !== 'manager' || req.body.years === undefined || member.role === 'owner') {
+          return res.status(409).json({ error: 'Already a member of this schedule' });
+        }
+        Object.assign(member, { role, years });
+      } else req.schedule.members.push({ userId: existingUser._id, role, years });
       await req.schedule.save();
       return res.status(201).json({ status: 'added', member: { userId: existingUser._id, role } });
     }
 
-    const invite = await addPendingInvite(req.schedule._id, email, role, null, req.user._id);
+    const invite = await addPendingInvite(req.schedule._id, email, role, null, req.user._id, years);
     res.status(201).json({ status: 'pending', invite });
   } catch (err) {
     next(err);

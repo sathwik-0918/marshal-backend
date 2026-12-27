@@ -5,6 +5,7 @@ import os
 import traceback
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from generation import sports, mess, academic_calendar, project, crt, timeline, change_engine, change_language
 from generation.change_assist import smart
 from generation.common import SpecError as GeneratorSpecError
@@ -18,6 +19,15 @@ from extraction import schedule_extractor
 # FastAPI runs them in a thread pool, so one slow request does not freeze all the others.
 
 app = FastAPI(title="MARSHAL ML/Agent Service")
+
+@app.middleware("http")
+async def require_key(request, call_next):
+    """When ML_SHARED_KEY is set, only the Express server can use this service (and the AI quota)."""
+    shared = os.getenv("ML_SHARED_KEY")
+    if shared and request.url.path != "/health" and request.headers.get("x-ml-key") != shared:
+        return JSONResponse({"success": False, "error": "Not allowed."}, status_code=401)
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,8 +93,8 @@ def generate_timetable(payload: dict):
         return {"success": False, "error": "No requirements provided"}
     try:
         spec, notes = requirement_extractor.extract_spec(text)
-        if payload.get("year"):
-            spec, shared = timetable_solver.for_year(spec, payload["year"], payload.get("busy") or [])
+        if payload.get("year") or payload.get("busy"):
+            spec, shared = timetable_solver.for_year(spec, payload.get("year") or "", payload.get("busy") or [])
             notes = notes + shared
         result = timetable_solver.generate_options(spec)
         summary = timetable_solver.section_summary(spec)
@@ -166,6 +176,7 @@ def timetable_change(payload: dict):
         entries, ops = payload.get("entries") or [], payload.get("ops")
         today = payload.get("today") or ""
         previous = payload.get("previous") or ""
+        outside = payload.get("busy") or []  # classes of linked departments
         if ops:
             text = payload.get("request") or ""
             ops = [change_language.Op(**op).model_dump() for op in ops]
@@ -181,16 +192,16 @@ def timetable_change(payload: dict):
         changes = [op for op in ops if op["kind"] not in ("show", "free")]
         on = next((op["date"] for op in changes if op["date"]), "")
         if not changes:
-            result = change_engine.answer(entries, ops[0])
+            result = change_engine.answer(entries, ops[0], outside)
         elif not on:
-            result = smart(asked, changes, entries, lambda o: change_engine.plan(entries, o))
+            result = smart(asked, changes, entries, lambda o: change_engine.plan(entries, o, outside), outside=outside)
         elif not today:  # the generator preview sends no date
             result = change_engine.reply("impossible", "This is a preview of the weekly timetable. "
                                                        "Save it first, then you can change a single day.")
         else:
             result = smart(asked, changes, entries,
-                           lambda o: change_engine.plan_for_date(entries, o, on, today, payload.get("overrides") or []),
-                           date=on)
+                           lambda o: change_engine.plan_for_date(entries, o, on, today, payload.get("overrides") or [], outside),
+                           date=on, outside=outside)
         return {"success": True, **result,
                 "understood": [line for line in map(change_language.describe, changes) if line]}
     except GeneratorSpecError as error:

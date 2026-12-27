@@ -4,10 +4,26 @@ const Person = require('../models/Person');
 const User = require('../models/User');
 
 const ANY_CASE = { locale: 'en', strength: 2 };
-const emailReady = () => Boolean(process.env.SMTP_USER && process.env.SMTP_PASS);
+// Many free hosts block Gmail's mail ports, so an HTTPS mail service (Brevo) is used when its key is set.
+const emailReady = () => Boolean(process.env.BREVO_API_KEY
+  ? process.env.EMAIL_FROM : process.env.SMTP_USER && process.env.SMTP_PASS);
 let mailer;
 
+async function sendByWeb(bcc, subject, text) {
+  const from = { name: 'MARSHAL', email: process.env.EMAIL_FROM };
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sender: from, to: [from], bcc: bcc.map((email) => ({ email })), subject, textContent: text }),
+  });
+  if (!res.ok) throw new Error(`mail service said ${res.status}: ${(await res.text()).slice(0, 200)}`);
+}
+
 async function sendEmails(to, subject, text) {
+  if (process.env.BREVO_API_KEY) {
+    for (let i = 0; i < to.length; i += 90) await sendByWeb(to.slice(i, i + 90), subject, text);
+    return;
+  }
   mailer ||= nodemailer.createTransport({ service: 'gmail', auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } });
   for (let i = 0; i < to.length; i += 90) {
     await mailer.sendMail({ from: `MARSHAL <${process.env.SMTP_USER}>`, to: process.env.SMTP_USER, bcc: to.slice(i, i + 90), subject, text });

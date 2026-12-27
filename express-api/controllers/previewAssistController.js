@@ -1,4 +1,5 @@
 const readML = require('../utils/readML');
+const college = require('../services/college');
 
 const toEngine = (list) => list.map((e, i) => ({
   id: String(i), title: e.title, weekday: e.weekday, startTime: e.start_time,
@@ -21,12 +22,18 @@ async function forward(res, path, body) {
   }
 }
 
-function assist(req, res) {
+async function assist(req, res, next) {
   const { entries, text, ops, previous } = req.body;
   if (!usable(entries) || (!ops && (!text?.trim() || text.length > 500))) {
     return res.status(400).json({ error: 'Please write up to 500 characters.' });
   }
-  return forward(res, '/timetable/change', { entries: toEngine(entries), request: text, ops, previous });
+  try {
+    // Keep a preview change clear of the departments this new timetable shares people with.
+    const busy = await college.bookedIn(req.user._id, req.body.shareWith);
+    return await forward(res, '/timetable/change', { entries: toEngine(entries), request: text, ops, previous, busy });
+  } catch (err) {
+    return next(err);
+  }
 }
 
 function why(req, res) {

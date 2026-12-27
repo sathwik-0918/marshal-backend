@@ -6,7 +6,7 @@
 function serializeSchedule(schedule, viewerRole) {
   const obj = schedule.toObject ? schedule.toObject() : schedule;
   if (viewerRole) return obj;
-  const { members, accessCode, ...publicFields } = obj;
+  const { members, accessCode, linkedIds, notShared, ...publicFields } = obj;
   return publicFields;
 }
 
