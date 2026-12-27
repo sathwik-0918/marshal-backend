@@ -76,8 +76,7 @@ async function confirm(req, res, next) {
     // Checked again here, because the timetable may have changed since the preview.
     const taken = entries.map(slot);
     for (const mine of docs.map(slot)) {
-      const other = taken.find((t) => t.day === mine.day && t.start < mine.end && mine.start < t.end
-        && ((mine.room && t.room === mine.room) || mine.teachers.some((n) => t.teachers.includes(n))));
+      const other = taken.find((t) => college.clash(mine, t));
       if (other) return res.status(409).json({ error: `${mine.title} on ${mine.day} at ${mine.start} needs the same teacher or room as ${other.title} in another year. Please generate again.` });
     }
 

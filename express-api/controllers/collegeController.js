@@ -2,6 +2,7 @@ const Schedule = require('../models/Schedule');
 const AuditLog = require('../models/AuditLog');
 const User = require('../models/User');
 const college = require('../services/college');
+const { together } = require('../utils/transaction');
 const { generateAccessCode } = require('../services/accessCode');
 
 const isOwner = (req) => req.schedule.members.some((m) => m.userId.equals(req.user._id) && m.role === 'owner');
@@ -11,18 +12,28 @@ function common(mine, others) {
   const collect = (entries) => {
     const found = new Map();
     for (const e of entries) {
-      for (const name of college.teacherNames(college.meta(e, 'faculty'))) found.set(`t:${college.teacherKey(name)}`, { name, kind: 'Teacher' });
+      for (const name of college.teacherNames(college.meta(e, 'faculty'))) {
+        const id = `t:${college.teacherKey(name)}`;
+        const spellings = found.get(id)?.spellings || new Set();
+        found.set(id, { name, kind: 'Teacher', spellings: spellings.add(name) });
+      }
       if (e.venue) found.set(`r:${college.roomKey(e.venue)}`, { name: e.venue, kind: 'Room', lab: /lab/i.test(`${e.title} ${e.venue}`) });
     }
     return found;
   };
   const theirs = collect(others);
   const plain = (n) => n.toLowerCase().replace(/[^a-z0-9]/g, '');
-  return [...collect(mine)].filter(([key]) => theirs.has(key)).map(([key, value]) => {
+  return [...collect(mine)].flatMap(([key, { spellings, ...value }]) => {
     const other = theirs.get(key);
-    // Show both spellings, so "R.Kiran" and "S.Kiran" can be told apart and unticked.
-    const name = plain(other.name) === plain(value.name) ? value.name : `${value.name} / ${other.name}`;
-    return { key, ...value, name, lab: value.lab || other.lab };
+    if (!other) return [];
+    // For teachers, find a pair of spellings that can be one person.
+    let pair = [value.name, other.name];
+    if (spellings) {
+      pair = [...spellings].flatMap((a) => [...other.spellings].map((b) => [a, b])).find(([a, b]) => college.samePerson(a, b));
+      if (!pair) return [];
+    }
+    const name = plain(pair[0]) === plain(pair[1]) ? pair[0] : `${pair[0]} / ${pair[1]}`;
+    return [{ key, ...value, name, lab: value.lab || other.lab }];
   });
 }
 
@@ -36,6 +47,13 @@ async function overview(req, res, next) {
     const withClasses = new Set(timetables.map((e) => String(e.scheduleId)));
     const partnerEntries = linked.length ? await college.weekly({ $in: linked }) : [];
     const skip = new Set(req.schedule.notShared || []);
+    const far = (await college.connected([scheduleId])).filter((id) => id !== String(scheduleId) && !linked.includes(id));
+    const farEntries = far.length ? await college.weekly({ $in: far }) : [];
+    const through = far.length ? await Schedule.find({ _id: { $in: far }, status: { $ne: 'archived' } }).select('name').lean() : [];
+    const sharedNames = [...new Map([
+      ...common(entries, farEntries).filter((c) => c.kind === 'Teacher' || c.lab),
+      ...common(entries, partnerEntries),
+    ].map((c) => [c.key, c])).values()];
 
     const taken = (await college.committedElsewhere(req.schedule)).map((b) => ({
       ...college.slot({ weekday: b.day, startTime: b.start, endTime: b.end, venue: b.venue, metadata: [`faculty: ${b.faculty}`] }), dept: b.dept,
@@ -44,7 +62,7 @@ async function overview(req, res, next) {
     for (const e of entries) {
       const own = college.slot(e);
       for (const other of taken.filter((t) => college.clash(own, t))) {
-        const who = college.teacherNames(college.meta(e, 'faculty')).filter((n) => other.teachers.includes(college.teacherKey(n)));
+        const who = college.teacherNames(college.meta(e, 'faculty')).filter((n) => other.teachers.some((m) => college.samePerson(n, m)));
         clashes.add(`${who.join(', ') || e.venue}: ${own.day} ${own.start} is also booked in ${other.dept}.`);
       }
     }
@@ -60,7 +78,8 @@ async function overview(req, res, next) {
         userId: m.userId, role: m.role, years: m.years || [], name: byId.get(String(m.userId))?.name, email: byId.get(String(m.userId))?.email,
       })),
       timetables: mine.filter((s) => withClasses.has(String(s._id))).map((s) => ({ _id: s._id, name: s.name, linked: linked.includes(String(s._id)) })),
-      shared: common(entries, partnerEntries).map((c) => ({ ...c, on: !skip.has(c.key) })),
+      shared: sharedNames.map((c) => ({ ...c, on: !skip.has(c.key) })),
+      through: through.map((s) => s.name),
       clashes: [...clashes].slice(0, 30),
     });
   } catch (err) {
@@ -81,18 +100,22 @@ async function link(schedule, userId, ids, notShared) {
   const skip = new Set(notShared ?? schedule.notShared ?? []);
   fresh.filter((c) => c.kind === 'Room' && !c.lab).forEach((c) => skip.add(c.key));
 
-  // The other departments are updated first: if that fails, this one does not show as connected.
-  if (wanted.length) {
-    const theirs = common(mine, await college.weekly({ $in: wanted }));
-    const shared = theirs.filter((c) => !skip.has(c.key)).map((c) => c.key);
-    await Schedule.updateMany({ _id: { $in: wanted } }, { $addToSet: { linkedIds: schedule._id } });
-    await Schedule.updateMany({ _id: { $in: wanted } }, { $pull: { notShared: { $in: shared } } });
-    await Schedule.updateMany({ _id: { $in: wanted } }, { $addToSet: { notShared: { $each: [...skip] } } });
-  }
-  if (removed.length) await Schedule.updateMany({ _id: { $in: removed } }, { $pull: { linkedIds: schedule._id } });
-  schedule.linkedIds = [...kept, ...wanted];
-  schedule.notShared = [...skip];
-  await schedule.save();
+  const theirs = wanted.length ? common(mine, await college.weekly({ $in: wanted })) : [];
+  const shared = theirs.filter((c) => !skip.has(c.key)).map((c) => c.key);
+  await together(async (session) => {
+    const opts = session ? { session } : {};
+    // Without transactions the order still matters: this side shows as connected only at the end.
+    if (wanted.length) {
+      const partners = { _id: { $in: wanted } };
+      await Schedule.updateMany(partners, { $addToSet: { linkedIds: schedule._id } }, opts);
+      await Schedule.updateMany(partners, { $pull: { notShared: { $in: shared } } }, opts);
+      await Schedule.updateMany(partners, { $addToSet: { notShared: { $each: [...skip] } } }, opts);
+    }
+    if (removed.length) await Schedule.updateMany({ _id: { $in: removed } }, { $pull: { linkedIds: schedule._id } }, opts);
+    schedule.linkedIds = [...kept, ...wanted];
+    schedule.notShared = [...skip];
+    await schedule.save(opts);
+  });
 }
 
 async function setLinks(req, res, next) {

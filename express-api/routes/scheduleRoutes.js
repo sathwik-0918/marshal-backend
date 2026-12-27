@@ -4,6 +4,7 @@ const router = express.Router();
 const { requireAuthentication, attachUserIfPresent } = require('../middleware/auth');
 const { loadSchedule, requireReadAccess, requireRole, requireWholeTimetable } = require('../middleware/scheduleAccess');
 const limit = require('../middleware/limit');
+const approved = require('../middleware/creators');
 const scheduleController = require('../controllers/scheduleController');
 const referenceEntryController = require('../controllers/referenceEntryController');
 const changeController = require('../controllers/changeController');
@@ -32,22 +33,22 @@ const bulkImportController = require('../controllers/bulkImportController');
 router.get('/discover', scheduleController.discoverPublicSchedules);
 router.get('/mine', requireAuthentication, scheduleController.listMySchedules);
 router.post('/', requireAuthentication, scheduleController.createSchedule);
-router.post('/from-file/preview', requireAuthentication, limit(8), upload.single('file'), scheduleFromFileController.previewFromFile);
-router.post('/from-file/preview-document', requireAuthentication, limit(8), upload.single('file'), scheduleFromFileController.previewFromDocument);
+router.post('/from-file/preview', requireAuthentication, approved, limit(8), upload.single('file'), scheduleFromFileController.previewFromFile);
+router.post('/from-file/preview-document', requireAuthentication, approved, limit(8), upload.single('file'), scheduleFromFileController.previewFromDocument);
 router.post('/from-file/confirm', requireAuthentication, scheduleFromFileController.confirmFromFile);
 // Generation routes - MUST stay above router.use('/:scheduleId', loadSchedule),
 // same as /discover, /mine and /from-file/*. Below that line, "generate" is
 // read as a schedule ID and Mongoose throws the CastError you're seeing.
 router.get('/generate/departments', requireAuthentication, generateController.departments);
-router.post('/generate/preview', requireAuthentication, limit(6), generateController.previewGeneration);
+router.post('/generate/preview', requireAuthentication, approved, limit(6), generateController.previewGeneration);
 router.post('/generate/confirm', requireAuthentication, generateController.confirmGeneration);
-router.post('/generate/refine', requireAuthentication, limit(10), generateController.refineGeneration);
-router.post('/generate/explain', requireAuthentication, limit(10), generateController.explainGeneration);
+router.post('/generate/refine', requireAuthentication, approved, limit(10), generateController.refineGeneration);
+router.post('/generate/explain', requireAuthentication, approved, limit(10), generateController.explainGeneration);
 const previewAssist = require('../controllers/previewAssistController');
-router.post('/generate/assist', requireAuthentication, limit(15), previewAssist.assist);
+router.post('/generate/assist', requireAuthentication, approved, limit(15), previewAssist.assist);
 router.post('/generate/why', requireAuthentication, previewAssist.why);
-router.post('/generate/exam/preview', requireAuthentication, limit(6), generateExamController.previewExam);
-router.post('/generate/structured/:kind/preview', requireAuthentication, limit(6), generateStructuredController.previewStructured);
+router.post('/generate/exam/preview', requireAuthentication, approved, limit(6), generateExamController.previewExam);
+router.post('/generate/structured/:kind/preview', requireAuthentication, approved, limit(6), generateStructuredController.previewStructured);
 
 router.use('/:scheduleId', loadSchedule);
 
@@ -55,7 +56,7 @@ const assistant = require('../controllers/timetableAssistantController');
 const managers = [requireAuthentication, requireRole('manager')];
 
 router.get('/:scheduleId/assistant', managers, assistant.history);
-router.post('/:scheduleId/assistant', managers, limit(15), assistant.message);
+router.post('/:scheduleId/assistant', managers, approved, limit(15), assistant.message);
 router.post('/:scheduleId/assistant/apply', managers, assistant.apply);
 router.post('/:scheduleId/assistant/undo', managers, assistant.undo);
 router.delete('/:scheduleId/assistant', managers, assistant.clear);
@@ -65,7 +66,7 @@ router.post('/:scheduleId/people', managers, people.save);
 router.post('/:scheduleId/people/file', managers, upload.single('file'), people.readFile);
 router.delete('/:scheduleId/people/:personId', managers, people.remove);
 const years = require('../controllers/yearController');
-router.post('/:scheduleId/years/preview', managers, requireWholeTimetable, limit(6), years.preview);
+router.post('/:scheduleId/years/preview', managers, requireWholeTimetable, approved, limit(6), years.preview);
 router.post('/:scheduleId/years/confirm', managers, requireWholeTimetable, years.confirm);
 router.delete('/:scheduleId/years/:year', managers, years.remove);
 const collegeController = require('../controllers/collegeController');
@@ -80,7 +81,7 @@ router.delete('/:scheduleId/day-changes/:changeId', managers, assistant.removeDa
 router.get('/:scheduleId', attachUserIfPresent, requireReadAccess, scheduleController.getSchedule);
 router.get('/:scheduleId/reference-entries', attachUserIfPresent, requireReadAccess, referenceEntryController.listReferenceEntries);
 router.get('/:scheduleId/changes', attachUserIfPresent, requireReadAccess, changeController.listRecentChanges);
-router.post('/:scheduleId/report-problem', requireAuthentication, requireRole('stakeholder'), agentController.reportProblem);
+router.post('/:scheduleId/report-problem', requireAuthentication, requireRole('stakeholder'), approved, limit(10), agentController.reportProblem);
 router.post('/:scheduleId/knowledge', requireAuthentication, requireRole('manager'), requireWholeTimetable, upload.single('file'), knowledgeController.uploadKnowledge);
 router.patch('/:scheduleId', requireAuthentication, requireRole('manager'), requireWholeTimetable, scheduleController.updateSchedule);
 router.delete('/:scheduleId', requireAuthentication, requireRole('owner'), scheduleController.deleteSchedule);

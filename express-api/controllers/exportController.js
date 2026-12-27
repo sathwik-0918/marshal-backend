@@ -34,15 +34,16 @@ function views(entries, title) {
     ...grid(entries.filter((e) => college.meta(e, 'section') === s),
       (e) => [e.title, college.meta(e, 'faculty'), e.venue].filter(Boolean).join('\n')),
   }));
-  const people = new Map();
+  const people = [];
   for (const e of entries) {
     for (const name of college.teacherNames(college.meta(e, 'faculty'))) {
-      const person = people.get(college.teacherKey(name)) || { name, list: [] };
+      let person = people.find((p) => college.samePerson(p.name, name));
+      if (!person) people.push(person = { name, list: [] });
+      else if (name.length > person.name.length) person.name = name; // keep the fullest spelling
       person.list.push(e);
-      people.set(college.teacherKey(name), person);
     }
   }
-  const teachers = [...people.values()].sort((a, b) => a.name.localeCompare(b.name)).map((p) => ({
+  const teachers = people.sort((a, b) => a.name.localeCompare(b.name)).map((p) => ({
     name: p.name,
     ...grid(p.list, (e) => [e.title, college.meta(e, 'section'), e.venue].filter(Boolean).join('\n')),
   }));

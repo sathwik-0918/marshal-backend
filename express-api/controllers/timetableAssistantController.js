@@ -7,6 +7,7 @@ const { notifyPeople } = require('../services/notify');
 const readML = require('../utils/readML');
 const college = require('../services/college');
 const mongoose = require('mongoose');
+const { hasTransactions } = require('../utils/transaction');
 
 const STALE = 'The timetable has changed since this preview. Please ask again.';
 const mine = (req) => ({ scheduleId: req.schedule._id, userId: req.user._id });
@@ -87,6 +88,12 @@ async function message(req, res, next) {
     }
 
     const { success, error, ...answer } = data;
+    // A weekly change can still collide on a date that already has a one-day change.
+    if (!answer.date) {
+      for (const plan of answer.plans || []) {
+        plan.warnings = await college.dateWarnings(req.schedule, docs, plan.changes || [], today);
+      }
+    }
     const turn = await AssistantTurn.create({
       ...mine(req), text, version: req.schedule.currentVersion, readAt,
       reply: success ? answer : { status: 'error', message: error || 'I could not work that out.' },
@@ -101,15 +108,6 @@ const restoreWrites = (before, addedIds) => [
   ...addedIds.map((_id) => ({ deleteOne: { filter: { _id } } })),
   ...before.map((doc) => ({ replaceOne: { filter: { _id: doc._id }, replacement: doc, upsert: true, timestamps: false } })),
 ];
-
-let transactionsAvailable;
-async function hasTransactions() {
-  if (transactionsAvailable === undefined) {
-    const info = await mongoose.connection.db.admin().command({ hello: 1 });
-    transactionsAvailable = Boolean(info.setName || info.msg === 'isdbgrid');
-  }
-  return transactionsAvailable;
-}
 
 // Version, entries and history are saved together, or not at all.
 async function commit({ scheduleId, from, writes, rollback, log }) {
