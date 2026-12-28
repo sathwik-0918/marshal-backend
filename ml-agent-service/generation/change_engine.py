@@ -2,6 +2,8 @@
 Every message returned from this file is shown to ordinary users, so keep the wording plain."""
 import os
 import re
+import threading
+import time
 from collections import Counter, defaultdict
 from datetime import date
 
@@ -348,13 +350,43 @@ def one_teacher(rows, ops):
     return same, [{**o, **{f: same[o[f]] for f in TEACHER_FIELDS if o.get(f)}} for o in ops]
 
 
+BUDGET_SECONDS = float(os.getenv("CHANGE_BUDGET_SECONDS") or 30)  # solving time for one request
+QUIET_SECONDS = 4.0  # stop once the best answer has not improved for this long
+
+
+def _solve(solver, model, deadline):
+    solver.parameters.max_time_in_seconds = max(3.0, min(20.0, deadline - time.monotonic()))
+    solver.fixed_limit = True  # this request has its own budget: SOLVER_TIME_SCALE must not stretch it
+
+    class Watch(cp_model.CpSolverSolutionCallback):
+        timer = None
+
+        def on_solution_callback(self):
+            if self.timer:
+                self.timer.cancel()
+            self.timer = threading.Timer(QUIET_SECONDS, solver.stop_search)
+            self.timer.daemon = True
+            self.timer.start()
+
+    watch = Watch()
+    try:
+        return solver.solve(model, watch)
+    finally:
+        if watch.timer:
+            watch.timer.cancel()
+
+
 def plan(entries, ops, outside=()):
-    """Tries to solve it inside the years that were asked about. Other years move only if that fails."""
-    freeze = {"on": True}
-    result = _plan(entries, ops, outside, freeze)
-    # Running out of time does not prove that another year has to move.
-    if freeze.get("used") and not freeze.get("timed_out") and result["status"] in ("impossible", "no_change"):
-        result = _plan(entries, ops, outside, {"on": False})
+    """First moves only classes near the request, then the whole year, then other years."""
+    deadline = time.monotonic() + BUDGET_SECONDS
+    tried = {"on": True, "near": True, "deadline": deadline}
+    result = _plan(entries, ops, outside, tried)
+    # Running out of time does not prove that more classes have to move.
+    if tried.get("narrowed") and not tried.get("timed_out") and result["status"] in ("impossible", "no_change"):
+        tried = {"on": True, "deadline": deadline}
+        result = _plan(entries, ops, outside, tried)
+    if tried.get("used") and not tried.get("timed_out") and result["status"] in ("impossible", "no_change"):
+        result = _plan(entries, ops, outside, {"on": False, "deadline": deadline})
     return result
 
 
@@ -544,6 +576,17 @@ def _plan(entries, ops, outside, freeze):
     for index in same_day:
         other_days.append(_choice(ops, index, "Try other days too", to_days=sorted(used, key=WEEK.index)))
 
+    # Minimal perturbation (Muller, Rudova and Bartak, PATAT 2004): classes that share no
+    # section, teacher or room with the affected ones stay put, so the search is far smaller.
+    core = direct | set(added)
+    core_sections = {x for i in core for x in sessions[i]["sections"]}
+    core_people = {p for i in core for p in sessions[i]["who"]}
+    core_rooms = {key(sessions[i]["room"]) for i in core if sessions[i]["room"]}
+
+    def near(s):
+        return bool(s["sections"] & core_sections or core_people & set(s["who"])
+                    or (s["room"] and key(s["room"]) in core_rooms))
+
     cands = {}
     for i, s in enumerate(sessions):
         if i in removed:
@@ -555,6 +598,9 @@ def _plan(entries, ops, outside, freeze):
         if freeze["on"] and s["orig"] and i not in direct and apart(i):
             # Another year: keep it exactly where it is, so it never enters the search.
             cands[i], freeze["used"] = [(s["orig"]["day"], s["orig"]["s"], s["room"])], True
+            continue
+        if freeze.get("near") and core and s["orig"] and i not in core and not near(s):
+            cands[i], freeze["narrowed"] = [(s["orig"]["day"], s["orig"]["s"], s["room"])], True
             continue
         spots = {(d, t) for d in days for t in starts if t + length in ends
                  and all(t in year_starts[_year(x)] and any(a <= t and t + length <= z for a, z in teaching[x])
@@ -653,11 +699,13 @@ def _plan(entries, ops, outside, freeze):
         model.add_hint(v, int(not differs[k]))  # start the search from today's timetable
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 8
     solver.parameters.num_workers = int(os.getenv("SOLVER_WORKERS") or min(8, os.cpu_count() or 4))
     before, plans, seen = _clashes(rows), [], []
     for attempt in range(3):
-        status = solver.solve(model)
+        # Extra alternatives are a bonus: skip them when the first answer was slow.
+        if attempt and time.monotonic() > freeze["deadline"] - BUDGET_SECONDS / 2:
+            break
+        status = _solve(solver, model, freeze["deadline"])
         if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             if attempt == 0 and status != cp_model.INFEASIBLE:
                 freeze["timed_out"] = True

@@ -91,10 +91,10 @@ _REPAIR_PROMPT = (
 )
 
 
-def _make_llm(max_tokens):
+def _make_llm(max_tokens, retries=3, timeout=None):
     return ChatGroq(
         api_key=GROQ_API_KEY, model=os.getenv("LLM_MODEL", "openai/gpt-oss-120b"), temperature=0,
-        max_tokens=max_tokens, reasoning_effort="low", max_retries=3,
+        max_tokens=max_tokens, reasoning_effort="low", max_retries=retries, timeout=timeout,
     )
 
 
@@ -110,13 +110,13 @@ def _retry_after_seconds(message):
     return int(m.group(1) or 0) * 60 + seconds
 
 
-def _invoke_with_backoff(structured_llm, prompt, attempts=5):
+def _invoke_with_backoff(structured_llm, prompt, attempts=5, max_wait=None):
     for attempt in range(attempts):
         try:
             return structured_llm.invoke(prompt)
         except Exception as error:
             wait = _retry_after_seconds(str(error))
-            if wait is None or attempt == attempts - 1:
+            if wait is None or attempt == attempts - 1 or (max_wait is not None and wait > max_wait):
                 raise
             print(f"[requirement_extractor] rate limited, waiting {wait:.0f}s before retry")
             time.sleep(min(wait + 1, 45))

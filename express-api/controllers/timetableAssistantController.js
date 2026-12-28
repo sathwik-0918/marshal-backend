@@ -1,4 +1,5 @@
-﻿const ReferenceEntry = require('../models/ReferenceEntry');
+﻿const mlFailure = require('../utils/mlFailure');
+const ReferenceEntry = require('../models/ReferenceEntry');
 const Schedule = require('../models/Schedule');
 const AuditLog = require('../models/AuditLog');
 const AssistantTurn = require('../models/AssistantTurn');
@@ -79,12 +80,12 @@ async function message(req, res, next) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ entries, busy, busy_dates: busyDates, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
-        signal: AbortSignal.timeout(90000),
+        signal: AbortSignal.timeout(150000),
       });
       data = await readML(mlRes);
     } catch (err) {
       console.error('[assistant] planning service failed:', err.message);
-      return res.status(503).json({ error: 'The assistant is not responding right now. Please try again in a minute.' });
+      return res.status(503).json({ error: mlFailure(err) });
     }
 
     const { success, error, ...answer } = data;

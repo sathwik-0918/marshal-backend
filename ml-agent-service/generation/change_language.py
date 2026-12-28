@@ -88,8 +88,9 @@ def _ask_model(prompt, text):
            f'"Move to another day" means put the current day of that class in avoid_days.\n\nMessage: {text}')
     for limit in (2500, 4000):
         try:
-            llm = rq._make_llm(limit).bind(response_format={"type": "json_object"})
-            return _Read.model_validate_json(rq._strip_fences(rq._invoke_with_backoff(llm, ask).content))
+            # Someone is waiting on this one: fail clearly instead of sleeping for minutes.
+            llm = rq._make_llm(limit, retries=0, timeout=30).bind(response_format={"type": "json_object"})
+            return _Read.model_validate_json(rq._strip_fences(rq._invoke_with_backoff(llm, ask, attempts=3, max_wait=20).content))
         except Exception as error:
             print(f"[timetable_change] could not read the reply: {error}")
             if any(x in str(error) for x in ("rate_limit", "429", "Request too large")):

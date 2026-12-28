@@ -39,7 +39,7 @@ function installMlClient() {
     if (process.env.ML_SHARED_KEY) headers.set('x-ml-key', process.env.ML_SHARED_KEY);
     const next = { ...options, headers };
     // The caller's time limit started before the wake-up, so give the work its full time.
-    if (waited && options.signal) next.signal = AbortSignal.timeout(120000);
+    if (waited && options.signal) next.signal = AbortSignal.timeout(150000);
     try {
       const res = await send(url, next);
       lastSeen = res.status < 500 ? Date.now() : 0;

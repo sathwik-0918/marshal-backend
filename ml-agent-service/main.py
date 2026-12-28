@@ -2,6 +2,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import os
+import time
 import traceback
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -190,7 +191,9 @@ def timetable_change(payload: dict):
             text = (payload.get("request") or "").strip()
             if not text or len(text) > 500:
                 return {"success": False, "error": "Please describe the change in up to 500 characters."}
+            started = time.monotonic()
             read = change_language.interpret(text, entries, previous, today)
+            print(f"[change] the AI read the request in {time.monotonic() - started:.1f}s", flush=True)
             ops = read["ops"]
             if read["ask"]:
                 return {"success": True, **change_engine.reply("ask", read["ask"], options=read["options"])}
@@ -198,6 +201,7 @@ def timetable_change(payload: dict):
         changes = [op for op in ops if op["kind"] not in ("show", "free")]
         on = next((op["date"] for op in changes if op["date"]), "")
         outside = (payload.get("busy_dates") or {}).get(on, outside)  # their one-day changes for that date
+        planning = time.monotonic()
         if not changes:
             result = change_engine.answer(entries, ops[0], outside)
         elif not on:
@@ -209,6 +213,7 @@ def timetable_change(payload: dict):
             result = smart(asked, changes, entries,
                            lambda o: change_engine.plan_for_date(entries, o, on, today, payload.get("overrides") or [], outside),
                            date=on, outside=outside)
+        print(f"[change] planned in {time.monotonic() - planning:.1f}s", flush=True)
         return {"success": True, **result,
                 "understood": [line for line in map(change_language.describe, changes) if line]}
     except GeneratorSpecError as error:

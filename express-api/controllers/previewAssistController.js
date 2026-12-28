@@ -1,3 +1,4 @@
+const mlFailure = require('../utils/mlFailure');
 const readML = require('../utils/readML');
 const college = require('../services/college');
 
@@ -11,14 +12,14 @@ async function forward(res, path, body) {
   try {
     const mlRes = await fetch(`${process.env.ML_SERVICE_URL}${path}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(90000),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(150000),
     });
     const data = await readML(mlRes);
     if (!data.success) return res.status(400).json({ error: data.error || 'That did not work. Please try again.' });
     res.json(data);
   } catch (err) {
     console.error('[preview] planning service failed:', err.message);
-    res.status(503).json({ error: 'The assistant is not responding right now. Please try again in a minute.' });
+    res.status(503).json({ error: mlFailure(err) });
   }
 }
 
