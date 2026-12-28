@@ -4,10 +4,9 @@ from .text_utils import deep_clean_text
 
 
 class EmbeddingPipeline:
-    def __init__(self, model, chunk_size=800, chunk_overlap=150):
-        # model is a pre-loaded SentenceTransformer, shared across every
-        # schedule — see store_manager.py for where it's loaded once.
-        self.model = model
+    """Splits a document into clean, overlapping sections."""
+
+    def __init__(self, chunk_size=800, chunk_overlap=150):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
@@ -28,9 +27,3 @@ class EmbeddingPipeline:
                 continue
             cleaned.append(Document(page_content=cleaned_text, metadata=chunk.metadata))
         return cleaned
-
-    def embed_chunks(self, chunks):
-        cleaned_chunks = self.clean_chunks(chunks)
-        texts = [c.page_content for c in cleaned_chunks]
-        embeddings = self.model.encode(texts, batch_size=64, normalize_embeddings=True)
-        return embeddings, cleaned_chunks

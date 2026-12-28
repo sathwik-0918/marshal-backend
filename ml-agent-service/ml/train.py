@@ -62,9 +62,9 @@ def train_and_save():
         features_df, data["actual_duration"], data["delayed"], test_size=0.2, random_state=42
     )
 
-    duration_model = RandomForestRegressor(n_estimators=200, random_state=42)
+    duration_model = RandomForestRegressor(n_estimators=60, max_depth=10, min_samples_leaf=5, random_state=42)
     duration_model.fit(X_train, y_dur_train)
-    delay_model = RandomForestClassifier(n_estimators=200, random_state=42)
+    delay_model = RandomForestClassifier(n_estimators=60, max_depth=10, min_samples_leaf=5, random_state=42)
     delay_model.fit(X_train, y_delay_train)
 
     joblib.dump(duration_model, DURATION_MODEL_PATH)

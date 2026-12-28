@@ -1,69 +1,73 @@
-import os
-import faiss
-import numpy as np
-import pickle
-from .embedding_pipeline import EmbeddingPipeline
-from .text_utils import deep_clean_text
+"""
+Reference-text search for one schedule: Okapi BM25 over text chunks.
+
+BM25 replaced a sentence-transformers + FAISS index. It needs no model,
+no torch and almost no memory, and it is a strong baseline for retrieval
+(Thakur et al., "BEIR", 2021). The agent's LLM relevance check still
+judges meaning on top of it.
+"""
+import math
+import re
+from collections import Counter
+
+_WORD = re.compile(r"\w+", re.UNICODE)
+_STOP = frozenset("a an and are as at be by can for from i in is it of on or our the this to we what when where which who will with".split())
 
 
-class FaissVectorStore:
-    def __init__(self, persist_dir, model, chunk_size=800, chunk_overlap=150):
-        self.persist_dir = persist_dir
-        os.makedirs(self.persist_dir, exist_ok=True)
-        self.index = None
-        self.metadata = []
-        self.model = model
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
+def _tokens(text):
+    words = (w for w in _WORD.findall(text.lower()) if w not in _STOP)
+    return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words]
 
-    def build_from_documents(self, documents):
-        # Safe to call repeatedly on an already-loaded, non-empty store —
-        # add_embeddings() below only initializes self.index if it's None,
-        # otherwise it appends. That's what makes this also correct for
-        # incremental ingestion, not just a first build.
-        emb_pipe = EmbeddingPipeline(self.model, self.chunk_size, self.chunk_overlap)
-        chunks = emb_pipe.chunk_documents(documents)
-        embeddings, cleaned_chunks = emb_pipe.embed_chunks(chunks)
-        metadatas = [{"text": c.page_content, "source": c.metadata.get("source", "Unknown")} for c in cleaned_chunks]
-        if len(embeddings) > 0:
-            self.add_embeddings(np.array(embeddings).astype("float32"), metadatas)
-            self.save()
-        return len(metadatas)
 
-    def add_embeddings(self, embeddings, metadatas=None):
-        dim = embeddings.shape[1]
-        if self.index is None:
-            self.index = faiss.IndexFlatL2(dim)
-        self.index.add(embeddings)
-        if metadatas is not None:
-            self.metadata.extend(metadatas)
+class KeywordStore:
+    def __init__(self, chunks=(), k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.chunks = []          # {"text", "source"}
+        self._counts = []
+        self._df = Counter()
+        self._total = 0
+        self._seen = set()
+        for chunk in chunks:
+            self.add(chunk)
 
-    def save(self):
-        faiss.write_index(self.index, os.path.join(self.persist_dir, "faiss_index"))
-        with open(os.path.join(self.persist_dir, "metadata.pkl"), "wb") as f:
-            pickle.dump(self.metadata, f)
+    def __len__(self):
+        return len(self.chunks)
 
-    def load(self):
-        self.index = faiss.read_index(os.path.join(self.persist_dir, "faiss_index"))
-        with open(os.path.join(self.persist_dir, "metadata.pkl"), "rb") as f:
-            self.metadata = pickle.load(f)
+    def add(self, chunk):
+        """False when this exact text is already stored (same file uploaded twice)."""
+        text = (chunk.get("text") or "").strip()
+        if not text or text in self._seen:
+            return False
+        counts = Counter(_tokens(text))
+        self._seen.add(text)
+        self.chunks.append({"text": text, "source": chunk.get("source") or "Unknown"})
+        self._counts.append(counts)
+        self._df.update(counts.keys())
+        self._total += sum(counts.values())
+        return True
 
-    def search(self, query_embedding, top_k=5):
-        if self.index is None or self.index.ntotal == 0:
-            return []
-        top_k = min(top_k, self.index.ntotal)
-        distances, indices = self.index.search(query_embedding, top_k)
-        results = []
-        for idx, dist in zip(indices[0], distances[0]):
-            if idx < 0 or idx >= len(self.metadata):
-                continue
-            meta = self.metadata[idx]
-            if not meta.get("text", "").strip():
-                continue
-            results.append({"index": int(idx), "distance": float(dist), "metadata": meta})
-        return results
+    def has(self, text):
+        return text.strip() in self._seen
 
     def query(self, query_text, top_k=5):
-        cleaned_query = deep_clean_text(query_text)
-        query_embedding = self.model.encode([cleaned_query], normalize_embeddings=True).astype("float32")
-        return self.search(query_embedding, top_k)
+        n = len(self.chunks)
+        if not n:
+            return []
+        average = (self._total / n) or 1
+        terms = set(_tokens(query_text))
+        scored = []
+        for i, counts in enumerate(self._counts):
+            length = sum(counts.values())
+            score = 0.0
+            for term in terms:
+                tf = counts.get(term, 0)
+                if tf:
+                    idf = math.log(1 + (n - self._df[term] + 0.5) / (self._df[term] + 0.5))
+                    score += idf * tf * (self.k1 + 1) / (tf + self.k1 * (1 - self.b + self.b * length / average))
+            scored.append((score, i))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        # With only a few chunks, or no shared words at all (synonyms), let the
+        # relevance check read the top ones rather than returning nothing.
+        matched = [item for item in scored if item[0] > 0]
+        chosen = scored[:top_k] if n <= top_k or not matched else matched[:top_k]
+        return [{"index": i, "score": score, "metadata": self.chunks[i]} for score, i in chosen]

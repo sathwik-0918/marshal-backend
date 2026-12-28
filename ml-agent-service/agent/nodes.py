@@ -7,7 +7,6 @@ from agent.time_utils import parse_datetime, local_date, local_now, SCHEDULE_TZ,
 from agent import constraints as C
 from agent import planner as P
 from schemas import IntentExtraction, IntentRoute, QuerySpec, RuleNotes
-from ml import predictor
 from knowledge import store_manager
 from agent import query_engine
 from generation import feedback_extractor, timetable_solver, timetable_diff
@@ -185,7 +184,7 @@ def answer_schedule_query(state: AgentState) -> dict:
         if activity_item:
             try:
                 store = store_manager.get_store(state["schedule_id"])
-                if store.index is not None and store.index.ntotal > 0:
+                if len(store) > 0:
                     hits = store.query(query_text=f"{activity_item.title} {activity_item.venue}", top_k=3)
                     needles = [activity_item.title.lower(), activity_item.venue.lower()] + [r.lower() for r in activity_item.resources]
                     for h in hits:
@@ -264,7 +263,7 @@ def retrieve(state: AgentState) -> dict:
     _emit(state, "retrieve", "active", "Searching this schedule's documents")
     query = state.get("rewritten_query") or state["raw_message"]
     store = store_manager.get_store(state["schedule_id"])
-    if store.index is None or store.index.ntotal == 0:
+    if len(store) == 0:
         _emit(state, "retrieve", "done", "No documents uploaded for this schedule yet")
         return {"documents": [], "sources": []}
     results = store.query(query_text=query, top_k=5)
@@ -320,6 +319,7 @@ def rewrite(state: AgentState) -> dict:
 
 def get_ml_prediction(state: AgentState) -> dict:
     predictions = {}
+    from ml import predictor  # loaded on first use: scikit-learn is heavy for a small server
     for activity in state.get("relevant_activities") or []:
         try:
             local = parse_datetime(activity["scheduledStart"]).astimezone(SCHEDULE_TZ)

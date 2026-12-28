@@ -9,16 +9,7 @@ const { clerkAuth } = require('./middleware/auth');
 const errorHandler = require('./middleware/errorHandler');
 const routes = require('./routes');
 
-// The ML service accepts calls only with this key, when one is set.
-if (process.env.ML_SHARED_KEY) {
-  const send = global.fetch;
-  global.fetch = (url, options = {}) => {
-    if (!String(url).startsWith(process.env.ML_SERVICE_URL)) return send(url, options);
-    const headers = new Headers(options.headers);
-    headers.set('x-ml-key', process.env.ML_SHARED_KEY);
-    return send(url, { ...options, headers });
-  };
-}
+const ml = require('./utils/mlClient')();
 
 const app = express();
 app.set('trust proxy', 1); // hosted behind a proxy, so req.ip is the visitor
@@ -28,8 +19,15 @@ app.use(cors({ origin: process.env.CLIENT_ORIGIN, credentials: true }));
 app.use(express.json({ limit: '2mb' }));
 app.use(clerkAuth); // attaches req.auth if a session exists; never blocks by itself
 
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', mongoConnected: mongoose.connection.readyState === 1 });
+// The website calls this to wake the server. It also starts waking the ML
+// service and touches the database, which keeps a free Atlas cluster from pausing.
+app.get('/api/health', async (req, res) => {
+  ml.wake().catch(() => {});
+  let mongoConnected = mongoose.connection.readyState === 1;
+  if (mongoConnected) {
+    await mongoose.connection.db.admin().ping().catch(() => { mongoConnected = false; });
+  }
+  res.json({ status: 'ok', mongoConnected });
 });
 
 app.use('/api', routes);

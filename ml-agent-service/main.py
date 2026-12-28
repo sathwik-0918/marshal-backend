@@ -6,6 +6,8 @@ import traceback
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import solver_limits
+solver_limits.install()
 from generation import sports, mess, academic_calendar, project, crt, timeline, change_engine, change_language
 from generation.change_assist import smart
 from generation.common import SpecError as GeneratorSpecError
@@ -62,7 +64,11 @@ def ingest_knowledge(schedule_id: str = Form(...), file: UploadFile = File(...))
         text = content.decode("utf-8", errors="ignore")
     if not text.strip():
         return {"success": False, "error": "No extractable text found in this file"}
-    chunks_added = store_manager.add_text_document(schedule_id, text, source_name=filename)
+    try:
+        chunks_added = store_manager.add_text_document(schedule_id, text, source_name=filename)
+    except Exception:
+        traceback.print_exc()
+        return JSONResponse({"success": False, "error": "The document could not be saved. Please try again in a minute."}, status_code=503)
     return {"success": True, "chunksAdded": chunks_added, "filename": filename}
 
 
