@@ -7,6 +7,7 @@ import traceback
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import progress
 import solver_limits
 solver_limits.install()
 from generation import sports, mess, academic_calendar, project, crt, timeline, change_engine, change_language
@@ -29,6 +30,7 @@ async def require_key(request, call_next):
     shared = os.getenv("ML_SHARED_KEY")
     if shared and request.url.path != "/health" and request.headers.get("x-ml-key") != shared:
         return JSONResponse({"success": False, "error": "Not allowed."}, status_code=401)
+    progress.start(request.headers.get("x-job-id"))
     return await call_next(request)
 
 
@@ -43,6 +45,11 @@ app.add_middleware(
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/progress/{job_id}")
+def job_progress(job_id: str):
+    return progress.read(job_id)
 
 
 @app.post("/agent/process", response_model=AgentResponse)

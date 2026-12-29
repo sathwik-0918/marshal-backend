@@ -4,6 +4,7 @@ import re
 import time
 
 from langchain_groq import ChatGroq
+import progress
 from pydantic import BaseModel, Field
 
 from schemas import DayStructure, GenerationSpec, SessionRequirement
@@ -112,6 +113,7 @@ def _retry_after_seconds(message):
 
 def _invoke_with_backoff(structured_llm, prompt, attempts=5, max_wait=None):
     for attempt in range(attempts):
+        progress.step("Understanding what you wrote")
         try:
             return structured_llm.invoke(prompt)
         except Exception as error:
@@ -119,6 +121,7 @@ def _invoke_with_backoff(structured_llm, prompt, attempts=5, max_wait=None):
             if wait is None or attempt == attempts - 1 or (max_wait is not None and wait > max_wait):
                 raise
             print(f"[requirement_extractor] rate limited, waiting {wait:.0f}s before retry")
+            progress.step("Waiting for the free AI limit to reset")
             time.sleep(min(wait + 1, 45))
 
 

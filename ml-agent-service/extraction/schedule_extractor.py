@@ -3,6 +3,7 @@ from collections import Counter
 import re
 import time
 from langchain_groq import ChatGroq
+import progress
 from schemas import ScheduleExtraction
 from .marshal_parser import parse_marshal_text, _norm_date as normalize_date
 
@@ -150,6 +151,7 @@ def _invoke_with_backoff(structured_llm, prompt: str, attempts: int = 4):
             if wait is None or attempt == attempts - 1:
                 raise
             print(f"[schedule_extractor] rate limited, waiting {wait:.0f}s before retry")
+            progress.step("Waiting for the free AI limit to reset")
             time.sleep(min(wait + 1, 60))
 
 
@@ -289,6 +291,7 @@ def extract_from_text(raw_text: str) -> ScheduleExtraction:
               f"(shared context: {len(context)} chars)")
         results = []
         for i, chunk in enumerate(chunks):
+            progress.step(f"Reading part {i + 1} of {len(chunks)}", i, len(chunks))
             try:
                 results.append(_extract_single_chunk(
                     chunk, context if i > 0 else "", _lead_in(chunks[i - 1]) if i > 0 else ""))

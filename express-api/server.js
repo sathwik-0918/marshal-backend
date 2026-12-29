@@ -10,6 +10,7 @@ const errorHandler = require('./middleware/errorHandler');
 const routes = require('./routes');
 
 const ml = require('./utils/mlClient')();
+const jobs = require('./utils/jobs');
 
 const app = express();
 app.set('trust proxy', 1); // hosted behind a proxy, so req.ip is the visitor
@@ -17,6 +18,7 @@ connectDB();
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN, credentials: true }));
 app.use(express.json({ limit: '2mb' }));
+app.use(jobs.track);
 app.use(clerkAuth); // attaches req.auth if a session exists; never blocks by itself
 
 // The website calls this to wake the server. It also starts waking the ML
@@ -28,6 +30,17 @@ app.get('/api/health', async (req, res) => {
     await mongoose.connection.db.admin().ping().catch(() => { mongoConnected = false; });
   }
   res.json({ status: 'ok', mongoConnected });
+});
+
+// Is the assistant awake? The website shows this; the browser does the waking.
+app.get('/api/status', async (req, res) => {
+  const ready = await ml.check();
+  res.set('Cache-Control', 'no-store').json({ engine: ready ? 'ready' : 'starting', wakeUrl: ml.wakeUrl });
+});
+
+app.get('/api/progress/:id', async (req, res) => {
+  const info = jobs.valid(req.params.id) ? await ml.progress(req.params.id).catch(() => ({})) : {};
+  res.set('Cache-Control', 'no-store').json(info);
 });
 
 app.use('/api', routes);
