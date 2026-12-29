@@ -11,6 +11,7 @@ const routes = require('./routes');
 
 const ml = require('./utils/mlClient')();
 const jobs = require('./utils/jobs');
+const { requireAuthentication } = require('./middleware/auth');
 
 const app = express();
 app.set('trust proxy', 1); // hosted behind a proxy, so req.ip is the visitor
@@ -40,7 +41,11 @@ app.get('/api/status', async (req, res) => {
 
 app.get('/api/progress/:id', async (req, res) => {
   const info = jobs.valid(req.params.id) ? await ml.progress(req.params.id).catch(() => ({})) : {};
-  res.set('Cache-Control', 'no-store').json(info);
+  res.set('Cache-Control', 'no-store').json({ ...info, finished: jobs.finished(req.params.id) });
+});
+
+app.get('/api/jobs/:id', requireAuthentication, (req, res) => {
+  res.set('Cache-Control', 'no-store').json(jobs.lookup(req.params.id, req.user._id));
 });
 
 app.use('/api', routes);
