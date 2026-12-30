@@ -42,12 +42,33 @@ async function history(req, res, next) {
   }
 }
 
+const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+// The dates of a temporary change: one day, or up to a week, skipping days without classes.
+function datesBetween(from, to, weekdays) {
+  const out = [];
+  const day = new Date(`${from}T00:00:00Z`);
+  for (let i = 0; i < 7; i += 1, day.setUTCDate(day.getUTCDate() + 1)) {
+    const iso = day.toISOString().slice(0, 10);
+    if (i > 0 && !(to && iso <= to)) break;
+    if (!to || to === from || weekdays.has(WEEKDAYS[day.getUTCDay()])) out.push(iso);
+  }
+  return out;
+}
+
 async function message(req, res, next) {
   try {
     const { turnId, option } = req.body;
     let text = String(req.body.text || '').trim();
     let ops;
     let previous = '';
+    // What the user chose before typing: just ask, a temporary change, or a permanent one.
+    let scopeChoice = {
+      mode: ['ask', 'day', 'week'].includes(req.body.mode) ? req.body.mode : '',
+      date: isDate(req.body.date) ? req.body.date : '',
+      until: isDate(req.body.until) ? req.body.until : '',
+    };
 
     if (turnId) {
       const source = await AssistantTurn.findOne({ _id: turnId, ...mine(req) }).lean();
@@ -55,6 +76,7 @@ async function message(req, res, next) {
       if (!picked) return res.status(404).json({ error: 'That choice is no longer available. Please ask again.' });
       text = picked.label;
       ops = picked.ops;
+      scopeChoice = source.reply.scope || scopeChoice;
     } else {
       if (!text || text.length > 500) return res.status(400).json({ error: 'Please write up to 500 characters.' });
       const last = await AssistantTurn.findOne(mine(req)).sort({ _id: -1 }).lean();
@@ -71,6 +93,12 @@ async function message(req, res, next) {
       endTime: d.endTime, venue: d.venue,
       metadata: college.withinScope(scope, [college.meta(d, 'section')]) ? d.metadata : [...(d.metadata || []), 'locked: yes'],
     }));
+    const { mode, date, until } = scopeChoice;
+    if (mode === 'day' && (!date || date < today || (until && until < date))) {
+      return res.status(400).json({ error: 'Pick the date (today or later) for this temporary change.' });
+    }
+    const dates = mode === 'day' ? datesBetween(date, until, new Set(docs.map((d) => d.weekday))) : [];
+    if (mode === 'day' && !dates.length) return res.status(400).json({ error: 'There are no classes on those dates.' });
     const busy = await college.committedElsewhere(req.schedule);
     const busyDates = await college.busyByDate(req.schedule, today);
 
@@ -79,7 +107,7 @@ async function message(req, res, next) {
       const mlRes = await fetch(`${process.env.ML_SERVICE_URL}/timetable/change`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entries, busy, busy_dates: busyDates, request: text, ops, previous, today, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
+        body: JSON.stringify({ entries, busy, busy_dates: busyDates, request: text, ops, previous, today, mode, dates, overrides: saved.map(({ date, changes }) => ({ date, changes })) }),
         signal: AbortSignal.timeout(150000),
       });
       data = await readML(mlRes);
@@ -88,17 +116,21 @@ async function message(req, res, next) {
       return res.status(503).json({ error: mlFailure(err) });
     }
 
-    const { success, error, ...answer } = data;
-    // A weekly change can still collide on a date that already has a one-day change.
-    if (!answer.date) {
-      for (const plan of answer.plans || []) {
-        plan.warnings = await college.dateWarnings(req.schedule, docs, plan.changes || [], today);
+    const { success, error, days, ...single } = data;
+    // A request covering several dates comes back as one preview per date.
+    let turn;
+    for (const answer of days || [single]) {
+      // A weekly change can still collide on a date that already has a one-day change.
+      if (!answer.date) {
+        for (const plan of answer.plans || []) {
+          plan.warnings = await college.dateWarnings(req.schedule, docs, plan.changes || [], today);
+        }
       }
+      turn = await AssistantTurn.create({
+        ...mine(req), text, version: req.schedule.currentVersion, readAt,
+        reply: success ? { ...answer, scope: answer.date ? { mode: 'day', date: answer.date, until: '' } : scopeChoice } : { status: 'error', message: error || 'I could not work that out.' },
+      });
     }
-    const turn = await AssistantTurn.create({
-      ...mine(req), text, version: req.schedule.currentVersion, readAt,
-      reply: success ? answer : { status: 'error', message: error || 'I could not work that out.' },
-    });
     res.json({ turn });
   } catch (err) {
     next(err);

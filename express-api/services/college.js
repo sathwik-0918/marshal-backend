@@ -6,7 +6,10 @@ const DayChange = require('../models/DayChange');
 const TITLES = new Set(['mr', 'mrs', 'ms', 'dr', 'prof', 'sir', 'madam', 'miss', 'smt']);
 const meta = (e, name) => (e.metadata || []).map((m) => new RegExp(`^\\s*${name}\\s*:\\s*(.*)`, 'i').exec(m)?.[1]).find(Boolean)?.trim() || '';
 const yearOf = (section) => /^([1-4])-/.exec(section)?.[1] || '';
-const teacherNames = (value) => String(value || '').split(/[,/&]/).map((n) => n.trim()).filter(Boolean);
+// Same rule as the planner: a second teacher is never missed, and "(Asst)" is not part of a name.
+const teacherNames = (value) => String(value || '')
+  .replace(/\((?:[^)]*\b(?:asst|assistant|co-?faculty|in-?charge|coordinator)\b[^)]*)\)/gi, '')
+  .split(/[,;/&+]|\band\b/i).map((n) => n.trim()).filter(Boolean);
 // The planner's rule: "Mrs.aparna" and "Mrs.M.Aparna" are one teacher; "R.Kiran" and "S.Kiran" are two.
 const GENDER = { mr: 'm', sir: 'm', mrs: 'f', ms: 'f', miss: 'f', smt: 'f', madam: 'f' };
 function nameParts(name) {

@@ -27,13 +27,33 @@ function grid(entries, label) {
   return { head: slots.map((s) => `${s.start}-${s.end}`), rows };
 }
 
+// "DBMS Assignment/Tut" belongs to DBMS in the subject list.
+const baseTitle = (title) => String(title).replace(/(?:[\s/&+-]*\(?\b(?:assignment|assgn|tutorial|tut)s?\b\)?)+$/i, '').trim() || title;
+
+// One row per subject: [subject, faculty, periods a week].
+function subjectRows(entries, head) {
+  const slots = head.map((h) => h.split('-'));
+  const subjects = new Map();
+  for (const e of entries) {
+    const name = baseTitle(e.title);
+    const subject = subjects.get(name.toLowerCase()) || { name, teachers: [], periods: 0 };
+    for (const t of college.meta(e, 'faculty').split(/\s*[,;/&+]\s*|\s+and\s+/i).filter(Boolean)) {
+      if (!subject.teachers.some((known) => college.samePerson(known, t))) subject.teachers.push(t);
+    }
+    subject.periods += slots.filter(([start, end]) => start >= pad(e.startTime) && end <= pad(e.endTime)).length;
+    subjects.set(name.toLowerCase(), subject);
+  }
+  const rows = [...subjects.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return rows.some((r) => r.teachers.length) ? rows.map((r) => [r.name, r.teachers.join(' / '), r.periods]) : [];
+}
+
 function views(entries, title) {
   const sections = [...new Set(entries.map((e) => college.meta(e, 'section')))].sort();
-  const classes = sections.map((s) => ({
-    name: s ? `Section ${s}` : title,
-    ...grid(entries.filter((e) => college.meta(e, 'section') === s),
-      (e) => [e.title, college.meta(e, 'faculty'), e.venue].filter(Boolean).join('\n')),
-  }));
+  const classes = sections.map((s) => {
+    const own = entries.filter((e) => college.meta(e, 'section') === s);
+    const week = grid(own, (e) => [e.title, college.meta(e, 'faculty'), e.venue].filter(Boolean).join('\n'));
+    return { name: s ? `Section ${s}` : title, ...week, subjects: subjectRows(own, week.head) };
+  });
   const people = [];
   for (const e of entries) {
     for (const name of college.teacherNames(college.meta(e, 'faculty'))) {
@@ -86,13 +106,37 @@ function addTable(sheet, view) {
       cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
     }
   }
+  if (view.subjects?.length) addSubjects(sheet, view);
   sheet.addRow([]);
+}
+
+// Subject and faculty take merged columns so long names fit under the week.
+function addSubjects(sheet, view) {
+  const width = Math.max(3, view.head.length + 1);
+  const split = Math.max(1, Math.floor((width - 1) / 2));
+  sheet.addRow([]);
+  [['Subject', 'Faculty', 'Periods'], ...view.subjects].forEach(([name, faculty, periods], n) => {
+    const row = sheet.addRow([]);
+    row.getCell(1).value = name;
+    row.getCell(split + 1).value = faculty;
+    row.getCell(width).value = periods;
+    if (split > 1) sheet.mergeCells(row.number, 1, row.number, split);
+    if (width - 1 > split + 1) sheet.mergeCells(row.number, split + 1, row.number, width - 1);
+    row.height = 30;
+    for (let column = 1; column <= width; column += 1) {
+      const cell = row.getCell(column);
+      cell.alignment = { wrapText: true, vertical: 'middle', horizontal: column === width ? 'center' : 'left' };
+      cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+      if (!n) cell.font = { bold: true };
+    }
+  });
 }
 
 function html(title, list, changes) {
   const tables = list.map((v) => `<section><h2>${escape(title)} · ${escape(v.name)}</h2><table><tr><th>Day</th>${v.head.map((h) => `<th>${escape(h)}</th>`).join('')}</tr>${
     v.rows.map((r) => `<tr><th>${r.day}</th>${r.cells.map((c) => `<td colspan="${c.span}">${escape(c.text).replace(/\n/g, '<br>')}</td>`).join('')}</tr>`).join('')
-  }</table></section>`).join('');
+  }</table>${v.subjects?.length ? `<table class="notes"><tr><th>Subject</th><th>Faculty</th><th>Periods a week</th></tr>${
+    v.subjects.map((row) => `<tr>${row.map((cell) => `<td>${escape(cell)}</td>`).join('')}</tr>`).join('')}</table>` : ''}</section>`).join('');
   const later = changes.length ? `<section><h2>${escape(title)} · Changes for particular dates</h2><table class="notes"><tr><th>Date</th><th>Section</th><th>Change</th></tr>${
     changes.map((row) => `<tr>${row.map((v) => `<td>${escape(v)}</td>`).join('')}</tr>`).join('')}</table></section>` : '';
   return `<!doctype html><meta charset="utf-8"><title>${escape(title)}</title><style>
@@ -100,7 +144,7 @@ function html(title, list, changes) {
 section{break-after:page}section:last-child{break-after:auto}h2{font-size:15px;margin:0 0 8px}
 table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #444;padding:4px;text-align:center;overflow-wrap:anywhere}
 th{background:#fce8b2;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-.notes{table-layout:auto}.notes td{text-align:left}</style>${tables}${later}`;
+.notes{table-layout:auto;margin-top:8px}.notes td{text-align:left;padding:2px 6px}</style>${tables}${later}`;
 }
 
 async function download(req, res, next) {
