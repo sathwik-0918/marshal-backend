@@ -11,8 +11,6 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "@clerk/express": "^2.1.67",
-    "cors": "^2.8.6",
     "csv-parse": "^7.0.2",
     "dotenv": "^16.4.5",
     "exceljs": "^4.4.0",

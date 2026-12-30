@@ -8,6 +8,7 @@ import progress
 from pydantic import BaseModel, Field
 
 from schemas import DayStructure, GenerationSpec, SessionRequirement
+from .people import split_people
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
@@ -16,7 +17,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # so a longer input trades output headroom for input rather than tripping a 413.
 # Raise LLM_TOKENS_PER_REQUEST on a paid Groq plan to read longer requirements in one go.
 REQUEST_TOKEN_CEILING = int(os.getenv("LLM_TOKENS_PER_REQUEST") or 7600)
-FIXED_OVERHEAD_TOKENS = 1300
+FIXED_OVERHEAD_TOKENS = 1550
 CHARS_PER_TOKEN = 3.0
 MIN_OUTPUT_TOKENS = 2000
 MAX_OUTPUT_TOKENS = 4000
@@ -38,6 +39,9 @@ class CompactSpec(BaseModel):
     class_daily_cap_minutes: int = 0
     lab_daily_cap_minutes: int = 0
     rows: list[str] = Field(default_factory=list)
+    lab_rooms: list[str] = Field(default_factory=list)
+    lab_windows: list[str] = Field(default_factory=list)
+    max_continuous_periods: int = 0
 
 
 class RowsOnly(BaseModel):
@@ -67,10 +71,18 @@ _PROMPT = (
     "  section = label as written (A, B, C...), or empty if the text describes only one "
     "section; kind = class (one period), lab (long practical) or special (research, sports, "
     "seminar, VAP...); minutes = length of ONE occurrence; weekly_count = times per week, read "
-    "precisely; faculty = names separated by ';' or empty; venue = a specific room or lab only "
+    "precisely; faculty = EVERY teacher of that row, main teacher first and then any assistant, co-teacher or second lecturer, separated by ';' (never drop one, no role words), or empty; venue = a specific room or lab only "
     "if stated, else empty; daily_cap_minutes = a per-day limit for this subject only if "
     "explicitly stated, else empty.\n"
-    "  Example row: C|Machine Learning|class|50|5|Mrs. Anitha||\n\n"
+    "  Example row: C|Machine Learning|class|50|5|Mrs. Anitha||\n"
+    "  A split count such as '5 classes (4 theory + 1 assignment/tutorial)' is TWO rows: the subject with 4 and "
+    "'<subject> Assignment/Tut' with 1, same teacher. If every theory subject gets such a period, add that second "
+    "row for each theory subject of each section.\n"
+    "- lab_rooms: lab rooms to choose from when the text offers several labs for the lab sessions; leave a lab row's "
+    "venue empty then\n"
+    "- lab_windows: only if the text limits when labs can be held: one string each as "
+    "section|subject|days|from HH:MM|to HH:MM|room, days joined by ',', leave a part empty if it applies to all\n"
+    "- max_continuous_periods: most periods in a row a teacher may teach, if stated, else 0\n\n"
     "Rules: write a row for EVERY subject of EVERY section - never stop early, "
     "never skip a section because it looks similar to another. Put all sections in "
     "the same rows list. Use the same full subject name for the same subject in every "
@@ -180,12 +192,17 @@ def _parse_rows(rows, period_len, everyone=()):
         resolved_kind = _KINDS.get(kind.lower()) or ("class" if duration <= period_len else "special")
         key = (section.lower(), _subject_key(subject), resolved_kind, duration)
         if key in seen:
+            # The same subject listed again with a bigger count: keep the bigger one, never drop it silently.
+            for n, old in enumerate(sessions):
+                if (old.section.lower(), _subject_key(old.subject_name), old.session_kind, old.duration_minutes) == key:
+                    if weekly > old.weekly_count:
+                        sessions[n] = old.model_copy(update={"weekly_count": weekly})
             continue
         seen.add(key)
         cap_match = re.search(r"\d+", cap)
         sessions.append(SessionRequirement(
             subject_name=subject, session_kind=resolved_kind, duration_minutes=duration,
-            weekly_count=weekly, faculty=[n.strip() for n in re.split(r"[;/]", faculty) if n.strip()],
+            weekly_count=weekly, faculty=split_people(faculty),
             max_same_day_minutes=int(cap_match.group()) if cap_match else None,
             section=section, venue=venue,
         ))
@@ -268,6 +285,9 @@ def _recover_compact(raw_message):
         sections=[str(s) for s in (first.get("sections") or [])],
         section_rooms=[str(s) for s in (first.get("section_rooms") or [])],
         class_daily_cap_minutes=int(first.get("class_daily_cap_minutes") or 0),
+        lab_rooms=[str(r) for r in first.get("lab_rooms") or []],
+        lab_windows=[str(w) for w in first.get("lab_windows") or []],
+        max_continuous_periods=int(first.get("max_continuous_periods") or 0),
         lab_daily_cap_minutes=int(first.get("lab_daily_cap_minutes") or 0),
         rows=[str(r) for item in items for r in (item.get("rows") or [])],
     )
@@ -376,6 +396,9 @@ def _read_all(text, notes):
             else:
                 result.rows += compact.rows
                 result.section_rooms += compact.section_rooms
+                result.lab_rooms += compact.lab_rooms
+                result.lab_windows += compact.lab_windows
+                result.max_continuous_periods = result.max_continuous_periods or compact.max_continuous_periods
         result.sections = labels
         return result
 
@@ -410,6 +433,79 @@ def friendly_error(error):
     return "Couldn't generate a timetable from this. Try stating weekly counts and durations more explicitly."
 
 
+_SPLIT = re.compile(r"(\d)\s*(?:theory|lectures?|classes?)(?:\s+classes?)?\s*(?:\+|&|and|plus)\s*(\d)\s*"
+                    r"(?:class(?:es)?\s*(?:of|for)?\s*)?(?:assignment|tutorial|tut\b)", re.I)
+_EACH = re.compile(r"\b(?:each|every|all)\b[^.\n]{0,90}?\b(?:theory|subjects?)\b[^.\n]{0,90}?\b(?:assignment|tutorial)", re.I)
+_TUT = re.compile(r"assignment|tutorial|\btut\b", re.I)
+
+
+def _own_words(text, subject):
+    """The pieces of the request that talk about this subject, by name or initials."""
+    words = re.findall(r"[A-Za-z0-9]+", subject)
+    initials = "".join(w[0] for w in words if w.lower() not in ("and", "of", "the")).lower()
+    found = []
+    for piece in re.split(r"[\n;]|,(?![^()\n]*\))", text):
+        named = _subject_key(subject) in _subject_key(piece)
+        if named or (len(initials) > 1 and re.search(rf"\b{initials}\b", piece, re.I)):
+            found.append(piece)
+    return found
+
+
+def _add_tutorials(text, sessions, notes):
+    """'4 theory + 1 assignment tutorial' must never lose the tutorial period."""
+    splits = [(int(a), int(b)) for a, b in _SPLIT.findall(text)]
+    general = bool(_EACH.search(text))
+    if not splits and not general:
+        return sessions
+    done = {(s.section, _subject_key(_TUT.sub("", s.subject_name))) for s in sessions if _TUT.search(s.subject_name)}
+    out, added = [], []
+    for s in sessions:
+        out.append(s)
+        name = s.subject_name
+        if s.session_kind != "class" or _TUT.search(name) or (s.section, _subject_key(name)) in done:
+            continue
+        pieces = _own_words(text, name)
+        said = [(int(a), int(b)) for piece in pieces for a, b in _SPLIT.findall(piece)]
+        if pieces and not said and not general and any(re.search(r"\d", p) for p in pieces):
+            continue  # this subject's own line gives a plain count
+        choices = said or splits
+        theory, extra = next((c for c in choices if s.weekly_count == sum(c)), (0, 0))
+        if extra:
+            out[-1] = s.model_copy(update={"weekly_count": theory})
+        else:
+            extra = next((b for a, b in choices if a == s.weekly_count), 1 if general and not choices else 0)
+        if extra:
+            out.append(s.model_copy(update={"subject_name": f"{name} Assignment/Tut", "weekly_count": extra,
+                                            "max_same_day_minutes": None}))
+            added.append(f"{name} ({s.section})" if s.section else name)
+    if added:
+        notes.append(f"Kept a separate Assignment/Tut period for: {', '.join(added[:12])}"
+                     f"{' and more' if len(added) > 12 else ''}.")
+    return out
+
+
+def _college_minutes(value, default):
+    """'1:50' on a timetable means the afternoon."""
+    clock = _norm_time(value) if value else None
+    if not clock:
+        return default
+    minutes = int(clock[:2]) * 60 + int(clock[3:])
+    return minutes + 12 * 60 if minutes < 8 * 60 and "am" not in value.lower() else minutes
+
+
+def _windows(items):
+    out = []
+    for item in items:
+        section, subject, days, start, end, room = ([v.strip() for v in str(item).split("|")] + [""] * 6)[:6]
+        days = [_DAYS[d.strip()[:3].lower()] for d in re.split(r"[,;/&]", days) if d.strip()[:3].lower() in _DAYS]
+        low, high = _college_minutes(start, 0), _college_minutes(end, 24 * 60)
+        section = "" if section.lower() in ("all", "any") else _norm_section(section)
+        subject = "" if subject.lower() in ("all", "any", "lab", "labs") else subject
+        if days or low or high < 24 * 60 or room:
+            out.append({"section": section, "subject": subject, "days": days, "start": low, "end": high, "room": room})
+    return out
+
+
 def extract_spec(requirement_text):
     notes = []
     text = _tidy(requirement_text)
@@ -427,6 +523,8 @@ def extract_spec(requirement_text):
     for label in dict.fromkeys(map(_norm_section, compact.sections)):
         if len(compact.sections) > 1 and label and label not in read:
             notes.append(f"Section {label} is mentioned, but none of its subjects could be read.")
+
+    sessions = _add_tutorials(text, sessions, notes)
 
     for i, s in enumerate(sessions):
         cap = (compact.lab_daily_cap_minutes if s.session_kind == "lab"
@@ -460,7 +558,17 @@ def extract_spec(requirement_text):
         title=compact.title or "Generated timetable", working_days=days,
         day_structure=DayStructure(period_start_times=times, period_length_minutes=period_len, lunch_after_period_index=None),
         sessions=sessions,
+        lab_windows=_windows(compact.lab_windows),
+        lab_rooms=list(dict.fromkeys(r.strip() for r in compact.lab_rooms if r.strip())),
+        max_consecutive=max(0, compact.max_continuous_periods),
     )
+    if spec.lab_rooms:
+        notes.append(f"Labs without a fixed room are shared between: {', '.join(spec.lab_rooms)}.")
+    for w in spec.lab_windows:
+        when = f"{w['start'] // 60:02d}:{w['start'] % 60:02d}-{w['end'] // 60:02d}:{w['end'] % 60:02d}"
+        notes.append(f"Labs{' for section ' + w['section'] if w['section'] else ''} only on "
+                     f"{', '.join(w['days']) or 'any day'}, {'any time' if when == '00:00-24:00' else when}"
+                     f"{' in ' + w['room'] if w['room'] else ''}.")
     print(f"[requirement_extractor] title={spec.title!r} days={days} sessions={len(sessions)} "
           f"sections={sorted(sizes)} periods={len(times)} notes={len(notes)}")
     return spec, notes

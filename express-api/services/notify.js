@@ -30,6 +30,22 @@ async function sendEmails(to, subject, text) {
   }
 }
 
+// A message to one person, such as a sign-in code.
+async function sendOne(to, subject, text) {
+  if (!process.env.BREVO_API_KEY) {
+    mailer ||= nodemailer.createTransport({ service: 'gmail', auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } });
+    await mailer.sendMail({ from: `MARSHAL <${process.env.SMTP_USER}>`, to, subject, text });
+    return;
+  }
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sender: { name: 'MARSHAL', email: process.env.EMAIL_FROM }, to: [{ email: to }], subject, textContent: text }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`mail service said ${res.status}: ${(await res.text()).slice(0, 200)}`);
+}
+
 async function notifyPeople(schedule, actorId, message, sections = []) {
   try {
     const wanted = new Set(sections.flatMap((s) => String(s || '').split(',')).map((s) => s.trim().toUpperCase()).filter(Boolean));
@@ -50,4 +66,4 @@ async function notifyPeople(schedule, actorId, message, sections = []) {
   }
 }
 
-module.exports = { notifyPeople, emailReady, ANY_CASE };
+module.exports = { notifyPeople, emailReady, sendOne, ANY_CASE };

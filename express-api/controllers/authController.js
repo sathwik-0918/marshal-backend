@@ -1,0 +1,212 @@
+const { createHash, randomInt } = require('crypto');
+const AuthCode = require('../models/AuthCode');
+const User = require('../models/User');
+const session = require('../services/session');
+const passwords = require('../services/password');
+const google = require('../services/google');
+const { accountFor, proveEmail } = require('../services/accounts');
+const { emailReady, sendOne } = require('../services/notify');
+
+const CODE_MINUTES = 10;
+const WRONG = 'Email or password is not correct.';
+const view = (user) => user && {
+  id: String(user._id), name: user.name, email: user.email, avatarUrl: user.avatarUrl || '',
+  hasPassword: Boolean(user.passwordHash),
+};
+const cleanEmail = (v) => String(v || '').trim().toLowerCase();
+const isEmail = (v) => v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+const cleanName = (v) => String(v || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 80);
+
+// Counters in memory: enough for one server, and reset when it restarts.
+const counts = new Map();
+function tooMany(key, max, minutes) {
+  const now = Date.now();
+  const recent = (counts.get(key) || []).filter((t) => now - t < minutes * 60000);
+  if (counts.size > 5000) counts.clear();
+  counts.set(key, recent.length >= max ? recent : [...recent, now]);
+  return recent.length >= max;
+}
+const visitor = (req) => String(req.get('x-vercel-forwarded-for') || req.ip).split(',')[0].trim();
+const slow = (res) => res.status(429).json({ error: 'Too many tries. Please wait a few minutes and try again.' });
+
+const codeHash = (email, code) => createHash('sha256').update(`${email}:${code}`).digest('hex');
+
+async function newCode(email, purpose, extra = {}) {
+  const code = String(randomInt(1000000)).padStart(6, '0');
+  await AuthCode.findOneAndUpdate(
+    { email, purpose },
+    { $set: { ...extra, codeHash: codeHash(email, code), attempts: 0, expiresAt: new Date(Date.now() + CODE_MINUTES * 60000) } },
+    { upsert: true },
+  );
+  return code;
+}
+
+// Five guesses per code; a correct code works once.
+async function useCode(email, purpose, code) {
+  const found = await AuthCode.findOneAndUpdate(
+    { email, purpose, expiresAt: { $gt: new Date() }, attempts: { $lt: 5 } },
+    { $inc: { attempts: 1 } },
+  );
+  if (!found) return null;
+  return AuthCode.findOneAndDelete({ _id: found._id, codeHash: codeHash(email, String(code || '').replace(/\D/g, '')) });
+}
+
+const letter = (code) => `Your MARSHAL code is ${code}\n\nIt works for ${CODE_MINUTES} minutes. If you did not ask for it, ignore this message.`;
+const BAD_CODE = 'That code is not right or has expired. Check the latest email, or ask for a new code.';
+const NO_EMAIL = 'This server cannot send codes yet. Please use "Continue with Google", or ask the organiser.';
+const SENT = 'If that address can receive it, a 6-digit code is on its way. Check spam too.';
+
+const handle = (work) => async (req, res, next) => {
+  try { await work(req, res); } catch (err) { next(err); }
+};
+
+const options = (req, res) => res.json({ google: google.enabled(), email: emailReady(), minPassword: passwords.MIN });
+
+const me = handle(async (req, res) => {
+  const user = req.user && await User.findById(req.user._id).select('+passwordHash');
+  res.json({ user: view(user) || null });
+});
+
+const signupStart = handle(async (req, res) => {
+  const email = cleanEmail(req.body.email);
+  const name = cleanName(req.body.name);
+  if (!emailReady()) return res.status(503).json({ error: NO_EMAIL });
+  if (!name) return res.status(400).json({ error: 'Please enter your name.' });
+  if (!isEmail(email)) return res.status(400).json({ error: 'That email address does not look right.' });
+  const problem = await passwords.problem(req.body.password, email);
+  if (problem) return res.status(400).json({ error: problem });
+  if (tooMany(`code:${email}`, 5, 60) || tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
+  const passwordHash = await passwords.hash(req.body.password);
+  const existing = await accountFor(email);
+  // Same reply either way, so nobody can find out who has an account here.
+  const [subject, text] = existing?.passwordHash
+    ? ['You already have a MARSHAL account', 'Someone tried to sign up with this email. You already have an account: sign in, or choose "Forgot password".']
+    : ['Your MARSHAL code', letter(await newCode(email, 'signup', { name, passwordHash }))];
+  try {
+    await sendOne(email, subject, text);
+  } catch (err) {
+    console.error('[email]', err.message);
+    return res.status(503).json({ error: 'We could not send the email just now. Try again in a minute, or use "Continue with Google".' });
+  }
+  res.json({ message: SENT });
+});
+
+const signupVerify = handle(async (req, res) => {
+  const email = cleanEmail(req.body.email);
+  if (tooMany(`verify:${visitor(req)}`, 40, 15)) return slow(res);
+  const used = await useCode(email, 'signup', req.body.code);
+  if (!used) return res.status(400).json({ error: BAD_CODE });
+  const user = await proveEmail(email, { name: used.name, passwordHash: used.passwordHash });
+  await session.start(req, res, user._id);
+  res.json({ user: view(user) });
+});
+
+const login = handle(async (req, res) => {
+  const email = cleanEmail(req.body.email);
+  const password = String(req.body.password || '');
+  const near = `login:${email}:${visitor(req)}`;
+  if (tooMany(near, 8, 15) || tooMany(`login:${email}`, 40, 60) || tooMany(`logins:${visitor(req)}`, 60, 15)) return slow(res);
+  if (!email || !password || password.length > 512) return res.status(401).json({ error: WRONG });
+  const user = await accountFor(email);
+  if (!await passwords.verify(password, user?.passwordHash)) return res.status(401).json({ error: WRONG });
+  counts.delete(near);
+  await session.start(req, res, user._id);
+  res.json({ user: view(user) });
+});
+
+const resetStart = handle(async (req, res) => {
+  const email = cleanEmail(req.body.email);
+  if (!emailReady()) return res.status(503).json({ error: NO_EMAIL });
+  if (!isEmail(email)) return res.status(400).json({ error: 'That email address does not look right.' });
+  if (tooMany(`code:${email}`, 5, 60) || tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
+  if (await accountFor(email)) {
+    const code = await newCode(email, 'reset');
+    // Not awaited, so the reply takes the same time whether or not the account exists.
+    sendOne(email, 'Your MARSHAL code', letter(code)).catch((err) => console.error('[email]', err.message));
+  }
+  res.json({ message: SENT });
+});
+
+const resetVerify = handle(async (req, res) => {
+  const email = cleanEmail(req.body.email);
+  if (tooMany(`verify:${visitor(req)}`, 40, 15)) return slow(res);
+  const problem = await passwords.problem(req.body.password, email); // before the code is spent
+  if (problem) return res.status(400).json({ error: problem });
+  if (!await useCode(email, 'reset', req.body.code)) return res.status(400).json({ error: BAD_CODE });
+  const user = await proveEmail(email, { passwordHash: await passwords.hash(req.body.password) });
+  await session.endAll(user._id);
+  await session.start(req, res, user._id);
+  res.json({ user: view(user) });
+});
+
+const logout = handle(async (req, res) => {
+  await session.end(req, res);
+  res.json({ ok: true });
+});
+
+const logoutEverywhere = handle(async (req, res) => {
+  await session.end(req, res);
+  await session.endAll(req.user._id);
+  res.json({ ok: true });
+});
+
+const changePassword = handle(async (req, res) => {
+  if (tooMany(`change:${req.user._id}`, 8, 15)) return slow(res);
+  const user = await User.findById(req.user._id).select('+passwordHash');
+  if (!user.passwordHash || !await passwords.verify(String(req.body.current || ''), user.passwordHash)) {
+    return res.status(400).json({ error: 'Your current password is not correct.' });
+  }
+  const problem = await passwords.problem(req.body.password, user.email);
+  if (problem) return res.status(400).json({ error: problem });
+  user.passwordHash = await passwords.hash(req.body.password);
+  await user.save();
+  await session.endAll(user._id, req.sessionId);
+  res.json({ ok: true });
+});
+
+const rename = handle(async (req, res) => {
+  const name = cleanName(req.body.name);
+  if (!name) return res.status(400).json({ error: 'Please enter your name.' });
+  const user = await User.findByIdAndUpdate(req.user._id, { name }, { new: true }).select('+passwordHash');
+  res.json({ user: view(user) });
+});
+
+// Only paths inside this site, so sign-in can never forward someone elsewhere.
+const safePath = (v) => (/^\/(?![/\\])[^\\\s]*$/.test(String(v || '')) ? String(v) : '/app');
+
+const googleStart = handle(async (req, res) => {
+  if (!google.enabled()) return res.redirect('/sign-in?error=google_off');
+  const { flow, url } = google.begin();
+  session.setCookie(res, 'oauth', Buffer.from(JSON.stringify({ ...flow, next: safePath(req.query.next) })).toString('base64url'), 600);
+  return res.redirect(url);
+});
+
+const googleCallback = handle(async (req, res) => {
+  const back = (error) => res.redirect(`${session.siteUrl()}/sign-in?error=${error}`);
+  const saved = session.readCookie(req, 'oauth');
+  session.setCookie(res, 'oauth', '', 0); // one use only
+  try {
+    const flow = saved ? JSON.parse(Buffer.from(saved, 'base64url').toString()) : null;
+    if (req.query.error) return back('google_cancelled');
+    if (!flow || !req.query.code || req.query.state !== flow.state) return back('google_expired');
+    const claims = await google.finish(String(req.query.code), flow);
+    let user = await User.findOne({ googleId: claims.sub });
+    if (!user) {
+      if (!google.ownsEmail(claims)) return back('google_email');
+      const email = cleanEmail(claims.email);
+      const existing = await accountFor(email);
+      if (existing?.googleId && existing.googleId !== claims.sub) return back('google_other');
+      user = await proveEmail(email, { name: cleanName(claims.name), googleId: claims.sub, avatarUrl: claims.picture });
+    }
+    await session.start(req, res, user._id);
+    return res.redirect(`${session.siteUrl()}${safePath(flow.next)}`);
+  } catch (err) {
+    console.error('[google]', err.message);
+    return back('google_failed');
+  }
+});
+
+module.exports = {
+  options, me, signupStart, signupVerify, login, resetStart, resetVerify, logout, logoutEverywhere,
+  changePassword, rename, googleStart, googleCallback,
+};

@@ -10,6 +10,7 @@ from datetime import date
 from ortools.sat.python import cp_model
 
 from .common import WEEK, to_hhmm, to_min
+from .people import split_people
 
 BREAK = re.compile(r"\b(lunch|break|recess)\b", re.I)
 HONORIFICS = {"mr": "m", "sir": "m", "mrs": "f", "ms": "f", "miss": "f", "smt": "f", "dr": "", "prof": ""}
@@ -29,7 +30,7 @@ def _time(value):
 
 
 def people(faculty):
-    return [p.strip() for p in re.split(r"[,/&]", faculty or "") if p.strip()]
+    return split_people(faculty)
 
 
 def identities(names):
@@ -928,6 +929,63 @@ def _with_changes(entries, changes, day, n):
     return out
 
 
+def _tag(entry, name):
+    line = next((str(m) for m in entry.get("metadata") or [] if str(m).lower().startswith(f"{name}:")), "")
+    return line.partition(":")[2].strip()
+
+
+def _cover(todays, ops):
+    """Temporary absence: a class with a second teacher still runs, so it need not move."""
+    todays, covered = list(todays), {}
+    blocks = [o for o in ops if o["kind"] == "block" and o["faculty"] and not o.get("drop")]
+    for n, e in enumerate(todays):
+        names = split_people(_tag(e, "faculty"))
+        if len(names) < 2 or _tag(e, "locked") == "yes":
+            continue
+        start, end = to_min(e["startTime"]), to_min(e["endTime"])
+        absent = [o["faculty"] for o in blocks
+                  if start < (to_min(o["avoid_to"]) if o.get("avoid_to") else 24 * 60)
+                  and (to_min(o["avoid_from"]) if o.get("avoid_from") else 0) < end]
+        if not absent:
+            continue
+        alias = identities(names + absent)
+        stay = [x for x in names if alias[x] not in {alias[a] for a in absent}]
+        if not stay or len(stay) == len(names):  # nobody left to take it: it has to move
+            continue
+        covered[e["id"]] = (e, _tag(e, "faculty"))
+        meta = [m for m in e.get("metadata") or [] if not str(m).lower().startswith("faculty:")]
+        todays[n] = {**e, "metadata": [*meta, f"faculty: {', '.join(stay)}"]}
+    return todays, covered
+
+
+def _add_cover(result, covered, todays, ops, day):
+    left = {e["id"]: _tag(e, "faculty") for e in todays}
+    absent = [o["faculty"] for o in ops if o["kind"] == "block" and o["faculty"]]
+    names = [x for value in left.values() for x in split_people(value)]
+    alias = identities(names + absent)
+    elsewhere = any(alias[x] == alias[a] for x in names for a in absent)
+    if result["status"] != "ready" and (elsewhere and result["status"] != "no_change"):
+        return  # their other classes could not be fitted: report that first
+    plans = result["plans"] or [{"changes": [], "items": [], "other_years": [], "moved_others": 0}]
+    for one in plans:
+        for key, (e, before) in covered.items():
+            moved = [c for c in one["changes"] if c["id"] == key]
+            if moved:
+                moved[0]["from"]["faculty"] = before
+                continue
+            snap = {"day": day, "start": to_hhmm(to_min(e["startTime"])), "end": to_hhmm(to_min(e["endTime"])),
+                    "venue": e.get("venue") or "", "faculty": before, "title": e.get("title") or ""}
+            section = _tag(e, "section")
+            one["changes"].append({"id": key, "section": section, "from": snap, "to": {**snap, "faculty": left[key]}})
+            when = f"{day} {snap['start']}"
+            one["items"].append({"title": snap["title"], "section": section, "why": "you asked", "kind": "updated",
+                                 "detail": [f"Teacher: {before} \u2192 {left[key]}"], "from": when, "to": when})
+    who = ", ".join(sorted({left[k] for k in covered}))
+    result.update(status="ready", plans=plans, options=[], reasons=[], message=(
+        f"Classes with a second teacher stay at their time, taken by {who}. Please check they can take them alone. "
+        + (result["message"] if result["status"] == "ready" else "Nothing is saved until you press Apply.")))
+
+
 def plan_for_date(entries, ops, on, today, saved, outside=()):
     """Only that date's classes can be rearranged; the weekly timetable is not touched."""
     try:
@@ -946,9 +1004,12 @@ def plan_for_date(entries, ops, on, today, saved, outside=()):
         todays = _with_changes(todays, earlier["changes"], day, n)
     if not todays:
         return reply("no_change", f"There are no classes on {label}, so nothing needs to change.")
+    todays, covered = _cover(todays, ops)
     ops = [{**o, "day": "" if o["kind"] == "block" else day, "other_day": day if o["other_day"] else "",
             "to_days": [], "avoid_days": [day] if o["kind"] == "block" else []} for o in ops]
     result = plan(todays, ops, outside)
+    if covered:
+        _add_cover(result, covered, todays, ops, day)
     result["date"] = on
     result["reasons"] = [r.replace("The week is completely full", "That day is completely full") for r in result["reasons"]]
     if result["status"] == "impossible" and len(ops) == 1 and ops[0]["kind"] == "block" and not ops[0]["drop"]:

@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import date as Date
 
 from .change_engine import TEACHER_FIELDS, identities
+from .people import split_people
 
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 OTHER = r"(?:another|different|other|alternate|alternative|available|free)\s+(?:(?:available|free)\s+)?"
@@ -50,7 +51,7 @@ def _clock(value):
 def read(entries):
     return [{"title": e.get("title") or "", "day": e.get("weekday") or "",
              "start": _clock(e.get("startTime")), "end": _clock(e.get("endTime")), "room": e.get("venue") or "",
-             "teachers": [t for t in re.split(r"\s*(?:,|&|/)\s*", tag(e, "faculty")) if t],
+             "teachers": split_people(tag(e, "faculty")),
              "sections": [s.strip().upper() for s in tag(e, "section").split(",") if s.strip()],
              "locked": tag(e, "locked") == "yes"}
             for e in entries if e.get("weekday")]

@@ -2,6 +2,10 @@ import math
 import re
 from ortools.sat.python import cp_model
 from schemas import GenerationSpec
+from .change_engine import identities
+from .people import split_people, venue_keys
+
+MAX_IN_A_ROW = 3  # preferred longest unbroken stretch for one teacher
 
 DEFAULT_SOLVE_SECONDS = 15.0
 OBJECTIVE_MODES = ["balanced", "front_load_special", "back_load_special"]
@@ -17,18 +21,19 @@ _TITLES = {"mr", "mrs", "ms", "miss", "dr", "prof", "professor", "sir", "madam"}
 
 
 def _faculty_key(name):
-    """Canonical identity for a teacher: lowercase, titles and single-letter
-    initials dropped, so 'Mrs. M. Aparna', 'Mrs.Aparna' and 'mrs aparna' are
-    one person. Different first names stay distinct ('Vijay Kumar' vs
-    'Kishore Kumar'). Biased conservative on purpose: over-merging only
-    costs flexibility, under-merging double-books a real teacher."""
-    tokens = [t for t in re.split(r"[\s.]+", (name or "").lower()) if t]
-    kept = [t for t in tokens if t not in _TITLES and len(t) > 1]
-    return " ".join(kept) if kept else (name or "").strip().lower()
+    """Identity of a teacher for clash checks: titles dropped, initials kept, so
+    'R.Kiran' and 'S.Kiran' are two people. Spellings that are one person
+    ('Mrs.Aparna', 'Mrs. M. Aparna') are made identical first, in for_year."""
+    tokens = [t for t in re.split(r"[\s.]+", (name or "").lower()) if t and t not in _TITLES]
+    words = [t for t in tokens if len(t) > 1]
+    initials = "".join(sorted(t for t in tokens if len(t) == 1))
+    if not words:
+        return (name or "").strip().lower()
+    return " ".join(words) + (f"|{initials}" if initials else "")
 
 
 def _venue_key(venue):
-    return re.sub(r"\s+", "", (venue or "").lower())
+    return "+".join(venue_keys(venue))
 
 
 def _build_periods(day_structure):
@@ -159,17 +164,27 @@ def _other_years_check(spec, periods):
 
 
 def for_year(spec, year, busy):
-    """Labels sections like 2-A and records when other years use each teacher and room."""
-    sessions = [s.model_copy(update={"section": f"{year}-{s.section or 'A'}"}) for s in spec.sessions] if year else spec.sessions
+    """Gives each teacher one spelling, labels sections like 2-A and records when
+    other years use each teacher and room. Call it for every new timetable."""
+    others = [split_people(b.get("faculty")) for b in busy]
+    alias = identities([f for s in spec.sessions for f in s.faculty] + [n for names in others for n in names])
+    sessions = [s.model_copy(update={
+        "faculty": list(dict.fromkeys(alias[f] for f in s.faculty)),
+        **({"section": f"{year}-{s.section or 'A'}"} if year else {}),
+    }) for s in spec.sessions]
     taken = []
-    for b in busy:
-        users = [("teacher", _faculty_key(n)) for n in re.split(r"[,/&]", b.get("faculty") or "") if n.strip()]
-        users.append(("room", _venue_key(b.get("venue"))))
+    for b, names in zip(busy, others):
+        users = [("teacher", _faculty_key(alias[n])) for n in names]
+        users += [("room", k) for k in venue_keys(b.get("venue"))]
         taken += [{"kind": k, "key": v, "day": b["day"], "start": _hhmm_to_min(b["start"]),
                    "end": _hhmm_to_min(b["end"])} for k, v in users if v]
     keys = {t["key"] for t in taken if t["kind"] == "teacher"}
     shared = sorted({f for s in sessions for f in s.faculty if _faculty_key(f) in keys})
     notes = [f"Also teaching elsewhere, so those times are kept clear: {', '.join(shared)}."] if shared else []
+    every = {_faculty_key(n) for n in alias.values()}
+    unsure = sorted({n for n in alias.values() if any(k.startswith(_faculty_key(n) + "|") for k in every)})
+    if unsure:
+        notes.append(f"More than one teacher could be meant by: {', '.join(unsure)}. Write the initials every time.")
     return spec.model_copy(update={"sessions": sessions, "busy": taken}), notes
 
 
@@ -191,6 +206,16 @@ def capacity_check(spec: GenerationSpec):
                 f"{s.subject_name} needs {span_k} consecutive periods ({s.duration_minutes} min), but no "
                 f"stretch that long exists in a day without crossing the lunch break."
             )}
+
+    for s in spec.sessions:
+        if s.session_kind == "lab" and s.weekly_count > 0 and spec.lab_windows:
+            span_k = math.ceil(s.duration_minutes / period_len)
+            inst = {"subject": s.subject_name, "section": s.section or "", "venue": s.venue or ""}
+            if not any(_lab_rule(spec, inst, day, periods[a][0], periods[a + span_k - 1][1])[0]
+                       for day in spec.working_days for a in _valid_starts(span_k, n_periods, lunch_idx)):
+                return {"feasible": False, "message": (
+                    f"{s.subject_name} needs {span_k} periods in a row, but none of the lab times you gave is long enough. "
+                    "Widen a lab time.")}
 
     supply = len(spec.working_days) * n_periods
     demand_by_section = {}
@@ -225,6 +250,101 @@ def _add_no_overlap(model, x, instances, starts_by_span, idx_list, n_days, n_per
                 model.add(sum(occupying) <= 1)
 
 
+def _pool(spec):
+    return list(dict.fromkeys([*spec.lab_rooms, *(w["room"] for w in spec.lab_windows if w.get("room"))]))
+
+
+def _lab_rule(spec, inst, day, start, end):
+    """Whether this lab may sit here, and which shared rooms it could use then."""
+    name = re.sub(r"[^a-z0-9]", "", inst["subject"].lower())
+    mine = [w for w in spec.lab_windows
+            if (not w.get("section") or inst["section"] == w["section"] or inst["section"].endswith("-" + w["section"]))
+            and re.sub(r"[^a-z0-9]", "", (w.get("subject") or "").lower()) in name]
+    fits = [w for w in mine if (not w["days"] or day in w["days"]) and w["start"] <= start and end <= w["end"]]
+    if inst["venue"]:
+        own = set(venue_keys(inst["venue"]))
+        return not mine or any(not w["room"] or own & set(venue_keys(w["room"])) for w in fits), []
+    if mine and not fits:
+        return False, []
+    rooms = [w["room"] for w in fits if w["room"]]
+    if not fits or any(not w["room"] for w in fits):
+        rooms += spec.lab_rooms
+    return True, list(dict.fromkeys(rooms))
+
+
+def _lab_slots(model, x, spec, instances, starts_by_span, relax):
+    """Lab timings are hard rules; a lab without a fixed room takes any free shared one (x[i, day, start, room])."""
+    if not spec.lab_windows and not spec.lab_rooms:
+        return
+    periods, _ = _build_periods(spec.day_structure)
+    table, used = _taken(spec), {}
+    for i, inst in enumerate(instances):
+        if inst["kind"] != "lab":
+            continue
+        for d, day in enumerate(spec.working_days):
+            for start in starts_by_span[inst["span"]]:
+                a, z = periods[start][0], periods[start + inst["span"] - 1][1]
+                allowed, rooms = _lab_rule(spec, inst, day, a, z)
+                if not allowed:
+                    model.add(x[i, d, start] == 0)
+                    continue
+                if not rooms or "venue" in relax:
+                    continue
+                choices = []
+                for room in rooms:
+                    keys = venue_keys(room)
+                    if any(_is_taken(table, "room", k, day, a, z) for k in keys):
+                        continue
+                    x[i, d, start, room] = var = model.new_bool_var(f"room_{i}_{d}_{start}_{len(choices)}")
+                    choices.append(var)
+                    for period in range(start, start + inst["span"]):
+                        for k in keys:
+                            used.setdefault((k, d, period), []).append(var)
+                model.add(sum(choices) == x[i, d, start])
+    for i, inst in enumerate(instances):  # classes with a fixed room occupy shared rooms too
+        for k in venue_keys(inst["venue"]):
+            for d in range(len(spec.working_days)):
+                for start in starts_by_span[inst["span"]]:
+                    for period in range(start, start + inst["span"]):
+                        if (k, d, period) in used:
+                            used[k, d, period].append(x[i, d, start])
+    for variables in used.values():
+        if len(variables) > 1:
+            model.add_at_most_one(variables)
+
+
+def _stretches(x, spec, instances, starts_by_span, n_periods, n_days, limit):
+    """Every run of limit+1 periods (not across lunch) for every teacher, other years included."""
+    periods, lunch_idx = _build_periods(spec.day_structure)
+    halves = [(0, n_periods)] if lunch_idx is None else [(0, lunch_idx + 1), (lunch_idx + 1, n_periods)]
+    table, teachers = _taken(spec), {}
+    for i, inst in enumerate(instances):
+        for key in {_faculty_key(f) for f in inst["faculty"]}:
+            teachers.setdefault(key, []).append(i)
+    for key, idx in teachers.items():
+        cap = max(limit, *(instances[i]["span"] for i in idx))  # a long lab can't be cut in two
+        for d in range(n_days):
+            for first, after in halves:
+                for w in range(first, after - cap):
+                    terms, fixed = [], 0
+                    for p in range(w, w + cap + 1):
+                        terms += [x[i, d, s] for i in idx for s in starts_by_span[instances[i]["span"]]
+                                  if s <= p < s + instances[i]["span"]]
+                        fixed += _is_taken(table, "teacher", key, spec.working_days[d], *periods[p])
+                    if terms:
+                        yield terms, fixed, cap
+
+
+def _rest_terms(model, x, spec, instances, starts_by_span, n_periods, n_days):
+    """Soft rule: avoid tiring teachers with more than a few periods back to back."""
+    out = []
+    for n, (terms, fixed, cap) in enumerate(_stretches(x, spec, instances, starts_by_span, n_periods, n_days, MAX_IN_A_ROW)):
+        excess = model.new_int_var(0, 2 * (cap + 1), f"tired_{n}")  # wide: this must never block a timetable
+        model.add(excess >= sum(terms) + fixed - cap)
+        out.append(excess)
+    return out
+
+
 def _build_core(spec, instances, starts_by_span, n_periods, n_days, forbidden=None, relax=frozenset()):
     """The hard rules only - shared by generation, feedback refinement and
     infeasibility diagnosis, so none of them can drift. relax lets the
@@ -257,8 +377,7 @@ def _build_core(spec, instances, starts_by_span, n_periods, n_days, forbidden=No
     if "venue" not in relax:
         venue_map = {}
         for i, inst in enumerate(instances):
-            vkey = _venue_key(inst["venue"])
-            if vkey:
+            for vkey in venue_keys(inst["venue"]):
                 venue_map.setdefault(vkey, []).append(i)
         for idx_list in venue_map.values():
             # A room used by only one section is already covered by that
@@ -272,12 +391,18 @@ def _build_core(spec, instances, starts_by_span, n_periods, n_days, forbidden=No
         for i, inst in enumerate(instances):
             users = [("teacher", _faculty_key(f)) for f in inst["faculty"] if "faculty" not in relax]
             if "venue" not in relax:
-                users.append(("room", _venue_key(inst["venue"])))
+                users += [("room", k) for k in venue_keys(inst["venue"])]
             for d, day in enumerate(spec.working_days):
                 for start in starts_by_span[inst["span"]]:
                     a, z = periods[start][0], periods[start + inst["span"] - 1][1]
                     if any(_is_taken(table, kind, key, day, a, z) for kind, key in users):
                         model.add(x[i, d, start] == 0)
+
+    if "lab_slots" not in relax:
+        _lab_slots(model, x, spec, instances, starts_by_span, relax)
+    if spec.max_consecutive and "rest" not in relax and "faculty" not in relax:
+        for terms, fixed, cap in _stretches(x, spec, instances, starts_by_span, n_periods, n_days, spec.max_consecutive):
+            model.add(sum(terms) <= max(0, cap - fixed))
 
     by_req = {}
     for i, inst in enumerate(instances):
@@ -360,12 +485,13 @@ def _to_reference_entries(spec, assignment):
 
 
 def _extract_assignment(spec, instances, starts_by_span, x, solver, n_days):
-    assignment = []
+    assignment, pool = [], _pool(spec)
     for i, inst in enumerate(instances):
         for d in range(n_days):
             for start in starts_by_span[inst["span"]]:
                 if (i, d, start) in x and solver.value(x[i, d, start]):
-                    assignment.append({**inst, "day": d, "start_period": start})
+                    room = next((r for r in pool if (i, d, start, r) in x and solver.value(x[i, d, start, r])), "")
+                    assignment.append({**inst, "day": d, "start_period": start, "venue": room or inst["venue"]})
     return assignment
 
 
@@ -377,6 +503,9 @@ def solve_once(spec, objective_mode="balanced"):
 
     model, x, by_req = _build_core(spec, instances, starts_by_span, n_periods, n_days)
     objective = _style_objective(model, x, instances, by_req, starts_by_span, n_days, objective_mode)
+    tired = _rest_terms(model, x, spec, instances, starts_by_span, n_periods, n_days)
+    if tired:
+        objective = (0 if objective is None else objective) + 4 * sum(tired)
     if objective is not None:
         model.minimize(objective)
 
@@ -404,6 +533,10 @@ def diagnose_infeasibility(spec):
         solver.parameters.max_time_in_seconds = 8.0
         return solver.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE)
 
+    if (spec.lab_windows or spec.lab_rooms) and solvable({"lab_slots"}):
+        return "The lab timings or lab rooms are the blocker - the labs don't all fit into the allowed slots. Add another lab time or room, or reduce lab sessions."
+    if spec.max_consecutive and solvable({"rest"}):
+        return f"The limit of {spec.max_consecutive} periods in a row for a teacher is the blocker - allow one more, or share the load."
     if solvable({"daily_cap"}):
         return "The same-subject daily limit is the blocker - a subject needs more time on some days than the limit allows. Raise its daily limit or reduce its weekly count."
     if solvable({"venue"}):
@@ -707,6 +840,9 @@ def refine_with_feedback(spec, rejected_reference_entries, feedback_constraints,
     objective = sum(disruption_terms) * 100 + sum(preference_terms) * 5
     if style_expr is not None:
         objective = objective + style_expr
+    tired = _rest_terms(model, x, spec, instances, starts_by_span, n_periods, n_days)
+    if tired:
+        objective = objective + 4 * sum(tired)
     model.minimize(objective)
 
     solver = cp_model.CpSolver()

@@ -149,6 +149,9 @@ class GenerationSpec(BaseModel):
     day_structure: DayStructure
     sessions: list[SessionRequirement]
     busy: list[dict] = Field(default_factory=list)  # teachers and rooms used by other years
+    lab_windows: list[dict] = Field(default_factory=list)  # when (and where) labs are allowed
+    lab_rooms: list[str] = Field(default_factory=list)  # rooms shared by labs that name none
+    max_consecutive: int = 0  # a teacher's limit of periods in a row, if the user states one
     
 class FeedbackConstraint(BaseModel):
     constraint_type: str = Field(description="separate_days | avoid_day | require_day | time_preference | faculty_unavailable | unsupported")

@@ -1,11 +1,9 @@
-require('dotenv').config(); // MUST stay the very first line — clerkAuth below reads
-                             // process.env.CLERK_SECRET_KEY when it's constructed,
-                             // so dotenv has to run before that require() resolves.
+require('dotenv').config(); // must stay first: everything below reads the environment
 const express = require('express');
-const cors = require('cors');
 const mongoose = require('mongoose');
 const connectDB = require('./config/db');
-const { clerkAuth } = require('./middleware/auth');
+const csrf = require('./middleware/csrf');
+const User = require('./models/User');
 const errorHandler = require('./middleware/errorHandler');
 const routes = require('./routes');
 
@@ -15,12 +13,17 @@ const { requireAuthentication } = require('./middleware/auth');
 
 const app = express();
 app.set('trust proxy', 1); // hosted behind a proxy, so req.ip is the visitor
-connectDB();
+// Replaces the old "one Clerk id per user" rule, which would block accounts made here.
+connectDB().then(() => User.syncIndexes()).catch((err) => console.error('[users] index update failed:', err.message));
 
-app.use(cors({ origin: process.env.CLIENT_ORIGIN, credentials: true }));
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
+  next();
+});
 app.use(express.json({ limit: '2mb' }));
+app.use(csrf);
 app.use(jobs.track);
-app.use(clerkAuth); // attaches req.auth if a session exists; never blocks by itself
 
 // The website calls this to wake the server. It also starts waking the ML
 // service and touches the database, which keeps a free Atlas cluster from pausing.

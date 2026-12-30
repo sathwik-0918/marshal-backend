@@ -5,6 +5,7 @@ const AuditLog = require('../models/AuditLog');
 const { parseCSV, validateRow, markDuplicates, annotateEmailStatus, inferDateRange, detectCsvShape, parseRecurringRow, parseDateRangeRow, validateReferenceEntry } = require('../services/csvImport');
 const { addPendingInvite } = require('../services/pendingInvites');
 const { generateAccessCode } = require('../services/accessCode');
+const { tidyTimetable } = require('../services/timetableTidy');
 
 function parseDateSafe(value) {
   if (!value) return undefined;
@@ -238,7 +239,7 @@ async function previewFromDocument(req, res, next) {
 
     markDuplicates(rawRows);
     await annotateEmailStatus(rawRows, new Set());
-    const referenceEntries = rawReferenceEntries.map((e, i) => validateReferenceEntry(e, i + 1));
+    const referenceEntries = tidyTimetable(rawReferenceEntries).map((e, i) => validateReferenceEntry(e, i + 1));
     const suggested = inferDateRange(rawRows);
 
     res.json({ rows: rawRows, referenceEntries, suggested, detectedScheduleType, additionalNotes, orgContext, extractionWarning: extractionWarning || '' });

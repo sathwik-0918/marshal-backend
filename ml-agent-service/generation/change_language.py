@@ -166,7 +166,14 @@ def _day_lines(rows):
     return "\n".join(lines)
 
 
-def interpret(text, entries, previous="", today=""):
+MODE_HINTS = {
+    "ask": "The user only wants information: use kind show or free unless they clearly ask for a change.",
+    "day": "Any change is temporary, for dates the app already knows. Never ask for a date.",
+    "week": "Any change is permanent, for the weekly timetable: date_only is false.",
+}
+
+
+def interpret(text, entries, previous="", today="", mode=""):
     rows = [r for r in rows_from(entries) if valid(r)]
     if not rows:
         raise SpecError("This timetable has no classes to change yet.")
@@ -205,6 +212,7 @@ lab_only: true when labs are meant.
 to_days, to_start, earliest, latest_end say where classes should go. avoid_days, avoid_from, avoid_to say when they must not be. For block, put days and hours in the avoid_* fields.
 Times are 24-hour HH:MM. In this college, "3" or "after 3" means 15:00.
 date_only: true only when a change is for one particular date (today, tomorrow, next Monday, 29 Dec, this week only). Then put that date in date as YYYY-MM-DD, using these coming days: {coming}. "Every Monday" is not date_only.
+{MODE_HINTS.get(mode, "")}
 If you cannot tell what is wanted, use kind unclear and put one short friendly question in question.
 Days with classes: {', '.join(d for d in WEEK if any(r['day'] == d for r in rows))}
 {listed('Subjects', 'subject')}
@@ -268,7 +276,7 @@ Sections: {', '.join(names['section']) or 'only one section'}
     out = {"ops": ops, "date_only": data.date_only, "ask": "", "options": []}
     if not ops or any(o["kind"] == "unclear" for o in ops):
         out["ask"] = data.question or UNCLEAR
-    elif data.date_only and not data.date and any(o["kind"] not in ("show", "free") for o in ops):
+    elif mode != "day" and data.date_only and not data.date and any(o["kind"] not in ("show", "free") for o in ops):
         out["ask"] = "Which date is this for? You can say tomorrow, next Monday or 29 December."
     elif unsure:
         index, field, label, value, found = unsure

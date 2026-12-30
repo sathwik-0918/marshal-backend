@@ -8,6 +8,7 @@ from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import progress
+from datetime import date as Date
 import solver_limits
 solver_limits.install()
 from generation import sports, mess, academic_calendar, project, crt, timeline, change_engine, change_language
@@ -107,16 +108,15 @@ def generate_timetable(payload: dict):
         return {"success": False, "error": "No requirements provided"}
     try:
         spec, notes = requirement_extractor.extract_spec(text)
-        if payload.get("year") or payload.get("busy"):
-            spec, shared = timetable_solver.for_year(spec, payload.get("year") or "", payload.get("busy") or [])
-            notes = notes + shared
+        spec, shared = timetable_solver.for_year(spec, payload.get("year") or "", payload.get("busy") or [])
+        notes = notes + shared
         result = timetable_solver.generate_options(spec)
         summary = timetable_solver.section_summary(spec)
         notes = notes + timetable_solver.fill_notes(summary)
     except Exception as error:
         traceback.print_exc()
         return {"success": False, "error": requirement_extractor.friendly_error(error)}
-    return {"success": True, "spec": spec.model_dump(exclude={"busy"}), "extraction_notes": notes, "section_summary": summary, **result}
+    return {"success": True, "spec": spec.model_dump(), "extraction_notes": notes, "section_summary": summary, **result}
 
 
 @app.post("/generate/exam")
@@ -184,10 +184,39 @@ def timetable_why(payload: dict):
         return {"success": False, "error": "I couldn't work out the details for that class."}
 
 
+def _for_dates(asked, changes, entries, dates, today, payload):
+    """A temporary change: each chosen date is planned on its own; the weekly timetable stays."""
+    named = {d for op in changes for d in [op.get("day"), *op.get("avoid_days", [])] if d}
+    results = []
+    for on in dates:
+        weekday = change_engine.WEEK[Date.fromisoformat(on).weekday()]
+        if named and weekday not in named:
+            if len(dates) == 1:
+                return change_engine.reply("ask", f"You picked a {weekday}, but your message mentions "
+                                           f"{', '.join(sorted(named))}. Pick that date, or leave the day out.")
+            continue
+        outside = (payload.get("busy_dates") or {}).get(on, payload.get("busy") or [])
+        result = smart(asked, [{**op, "date": on} for op in changes], entries,
+                       lambda o: change_engine.plan_for_date(entries, o, on, today, payload.get("overrides") or [], outside),
+                       date=on, outside=outside)
+        result["date"] = on
+        if result["status"] == "ask":
+            if len(dates) > 1:
+                result.pop("date", None)  # the answer then applies to the whole range again
+            return result
+        results.append(result)
+    if not results:
+        return change_engine.reply("no_change", "None of the chosen dates fall on the day you mentioned.")
+    useful = [r for r in results if r["status"] != "no_change"] or results[:1]
+    return useful[0] if len(useful) == 1 else {"days": useful}
+
+
 @app.post("/timetable/change")
 def timetable_change(payload: dict):
     try:
         entries, ops = payload.get("entries") or [], payload.get("ops")
+        mode = payload.get("mode") or ""  # ask | day | week, chosen by the user before typing
+        dates = [d for d in payload.get("dates") or [] if isinstance(d, str)][:7] if mode == "day" else []
         today = payload.get("today") or ""
         previous = payload.get("previous") or ""
         outside = payload.get("busy") or []  # classes of linked departments
@@ -199,13 +228,25 @@ def timetable_change(payload: dict):
             if not text or len(text) > 500:
                 return {"success": False, "error": "Please describe the change in up to 500 characters."}
             started = time.monotonic()
-            read = change_language.interpret(text, entries, previous, today)
+            read = change_language.interpret(text, entries, previous, today, mode)
             print(f"[change] the AI read the request in {time.monotonic() - started:.1f}s", flush=True)
             ops = read["ops"]
             if read["ask"]:
                 return {"success": True, **change_engine.reply("ask", read["ask"], options=read["options"])}
         asked = f"{previous} {text}"
         changes = [op for op in ops if op["kind"] not in ("show", "free")]
+        if mode == "ask" and changes:  # reading only: show the classes, change nothing
+            first = changes[0]
+            shown = change_engine.answer(entries, {**first, "kind": "show",
+                                                   "day": first["day"] or (first["avoid_days"] or [""])[0]}, outside)
+            shown["message"] = ("Nothing was changed, because 'Just ask' is on. To change it, choose 'One day' or "
+                                "'Every week'. " + shown["message"])
+            return {"success": True, **shown, "understood": []}
+        if mode == "week":
+            changes = [{**op, "date": ""} for op in changes]
+        if dates and changes:
+            return {"success": True, **_for_dates(asked, changes, entries, dates, today, payload),
+                    "understood": [line for line in map(change_language.describe, changes) if line]}
         on = next((op["date"] for op in changes if op["date"]), "")
         outside = (payload.get("busy_dates") or {}).get(on, outside)  # their one-day changes for that date
         planning = time.monotonic()
