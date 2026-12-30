@@ -14,6 +14,20 @@ async function accountFor(email) {
   return users.find((u) => schedule?.members.some((m) => String(m.userId) === String(u._id))) || users[users.length - 1];
 }
 
+// Older records with the same email can never be signed into, so their timetables move across.
+async function adopt(user) {
+  const others = await User.find({ email: user.email, _id: { $ne: user._id }, passwordHash: null, googleId: null })
+    .collation(ANY_CASE).select('_id').lean();
+  for (const { _id: old } of others) {
+    await Schedule.updateMany(
+      { $and: [{ 'members.userId': old }, { 'members.userId': { $ne: user._id } }] },
+      { $set: { 'members.$[m].userId': user._id } },
+      { arrayFilters: [{ 'm.userId': old }] },
+    );
+    await Schedule.updateMany({ ownerId: old }, { $set: { ownerId: user._id } });
+  }
+}
+
 // Call only after the person has shown the email is theirs.
 async function proveEmail(email, { name, passwordHash, googleId, avatarUrl }) {
   let user = await accountFor(email);
@@ -23,8 +37,9 @@ async function proveEmail(email, { name, passwordHash, googleId, avatarUrl }) {
   if (googleId) user.googleId = googleId;
   if (avatarUrl) user.avatarUrl = avatarUrl;
   await user.save();
+  await adopt(user);
   await resolvePendingInvitesForUser(user);
   return user;
 }
 
-module.exports = { accountFor, proveEmail };
+module.exports = { accountFor, adopt, proveEmail };

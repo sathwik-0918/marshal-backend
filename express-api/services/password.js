@@ -4,7 +4,7 @@ const { randomBytes, scrypt, timingSafeEqual, createHash } = require('crypto');
 const N = 2 ** 15;
 const R = 8;
 const P = 3;
-const MIN = 10;
+const MIN = 15; // NIST SP 800-63B-4: a password used on its own needs 15
 const MAX = 128;
 
 const derive = (password, salt, n, r, p) => new Promise((resolve, reject) => {

@@ -1,10 +1,11 @@
-const { createHash, randomInt } = require('crypto');
+const { createHmac, randomInt } = require('crypto');
+const RateCount = require('../models/RateCount');
 const AuthCode = require('../models/AuthCode');
 const User = require('../models/User');
 const session = require('../services/session');
 const passwords = require('../services/password');
 const google = require('../services/google');
-const { accountFor, proveEmail } = require('../services/accounts');
+const { accountFor, adopt, proveEmail } = require('../services/accounts');
 const { emailReady, sendOne } = require('../services/notify');
 
 const CODE_MINUTES = 10;
@@ -17,19 +18,23 @@ const cleanEmail = (v) => String(v || '').trim().toLowerCase();
 const isEmail = (v) => v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 const cleanName = (v) => String(v || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 80);
 
-// Counters in memory: enough for one server, and reset when it restarts.
-const counts = new Map();
-function tooMany(key, max, minutes) {
-  const now = Date.now();
-  const recent = (counts.get(key) || []).filter((t) => now - t < minutes * 60000);
-  if (counts.size > 5000) counts.clear();
-  counts.set(key, recent.length >= max ? recent : [...recent, now]);
-  return recent.length >= max;
+// Counted in the database, so a restart or a second server does not reset the limits.
+const windowOf = (key, minutes) => `${key.slice(0, 400)}|${Math.floor(Date.now() / (minutes * 60000))}`;
+async function tooMany(key, max, minutes) {
+  const span = minutes * 60000;
+  const row = await RateCount.findOneAndUpdate(
+    { _id: windowOf(key, minutes) },
+    { $inc: { n: 1 }, $setOnInsert: { expiresAt: new Date((Math.floor(Date.now() / span) + 1) * span) } },
+    { upsert: true, returnDocument: 'after' },
+  ).lean();
+  return row.n > max;
 }
 const visitor = (req) => String(req.get('x-vercel-forwarded-for') || req.ip).split(',')[0].trim();
 const slow = (res) => res.status(429).json({ error: 'Too many tries. Please wait a few minutes and try again.' });
 
-const codeHash = (email, code) => createHash('sha256').update(`${email}:${code}`).digest('hex');
+// Keyed with a server secret: a copy of the database alone cannot be used to guess the 6 digits.
+const codeHash = (email, code) => createHmac('sha256', process.env.AUTH_SECRET || process.env.MONGO_URI || 'local')
+  .update(`code:${email}:${code}`).digest('hex');
 
 async function newCode(email, purpose, extra = {}) {
   const code = String(randomInt(1000000)).padStart(6, '0');
@@ -75,7 +80,7 @@ const signupStart = handle(async (req, res) => {
   if (!isEmail(email)) return res.status(400).json({ error: 'That email address does not look right.' });
   const problem = await passwords.problem(req.body.password, email);
   if (problem) return res.status(400).json({ error: problem });
-  if (tooMany(`code:${email}`, 5, 60) || tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
+  if (await tooMany(`code:${email}`, 5, 60) || await tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
   const passwordHash = await passwords.hash(req.body.password);
   const existing = await accountFor(email);
   // Same reply either way, so nobody can find out who has an account here.
@@ -93,7 +98,7 @@ const signupStart = handle(async (req, res) => {
 
 const signupVerify = handle(async (req, res) => {
   const email = cleanEmail(req.body.email);
-  if (tooMany(`verify:${visitor(req)}`, 40, 15)) return slow(res);
+  if (await tooMany(`verify:${visitor(req)}`, 40, 15)) return slow(res);
   const used = await useCode(email, 'signup', req.body.code);
   if (!used) return res.status(400).json({ error: BAD_CODE });
   const user = await proveEmail(email, { name: used.name, passwordHash: used.passwordHash });
@@ -105,11 +110,12 @@ const login = handle(async (req, res) => {
   const email = cleanEmail(req.body.email);
   const password = String(req.body.password || '');
   const near = `login:${email}:${visitor(req)}`;
-  if (tooMany(near, 8, 15) || tooMany(`login:${email}`, 40, 60) || tooMany(`logins:${visitor(req)}`, 60, 15)) return slow(res);
+  if (await tooMany(near, 8, 15) || await tooMany(`login:${email}`, 40, 60) || await tooMany(`logins:${visitor(req)}`, 60, 15)) return slow(res);
   if (!email || !password || password.length > 512) return res.status(401).json({ error: WRONG });
   const user = await accountFor(email);
   if (!await passwords.verify(password, user?.passwordHash)) return res.status(401).json({ error: WRONG });
-  counts.delete(near);
+  await RateCount.deleteOne({ _id: windowOf(near, 15) });
+  await adopt(user).catch(() => {});
   await session.start(req, res, user._id);
   res.json({ user: view(user) });
 });
@@ -118,7 +124,7 @@ const resetStart = handle(async (req, res) => {
   const email = cleanEmail(req.body.email);
   if (!emailReady()) return res.status(503).json({ error: NO_EMAIL });
   if (!isEmail(email)) return res.status(400).json({ error: 'That email address does not look right.' });
-  if (tooMany(`code:${email}`, 5, 60) || tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
+  if (await tooMany(`code:${email}`, 5, 60) || await tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
   if (await accountFor(email)) {
     const code = await newCode(email, 'reset');
     // Not awaited, so the reply takes the same time whether or not the account exists.
@@ -129,7 +135,7 @@ const resetStart = handle(async (req, res) => {
 
 const resetVerify = handle(async (req, res) => {
   const email = cleanEmail(req.body.email);
-  if (tooMany(`verify:${visitor(req)}`, 40, 15)) return slow(res);
+  if (await tooMany(`verify:${visitor(req)}`, 40, 15)) return slow(res);
   const problem = await passwords.problem(req.body.password, email); // before the code is spent
   if (problem) return res.status(400).json({ error: problem });
   if (!await useCode(email, 'reset', req.body.code)) return res.status(400).json({ error: BAD_CODE });
@@ -151,7 +157,7 @@ const logoutEverywhere = handle(async (req, res) => {
 });
 
 const changePassword = handle(async (req, res) => {
-  if (tooMany(`change:${req.user._id}`, 8, 15)) return slow(res);
+  if (await tooMany(`change:${req.user._id}`, 8, 15)) return slow(res);
   const user = await User.findById(req.user._id).select('+passwordHash');
   if (!user.passwordHash || !await passwords.verify(String(req.body.current || ''), user.passwordHash)) {
     return res.status(400).json({ error: 'Your current password is not correct.' });

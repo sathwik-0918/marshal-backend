@@ -93,7 +93,8 @@ async function confirmFromFile(req, res, next) {
     }
 
     // Skip/coerce malformed entries defensively rather than crash the whole import.
-    for (const entry of (referenceEntries || [])) {
+    // Names may have been corrected on screen, so join classes again. Solved timetables are left as they are.
+    for (const entry of (plannerSpec ? referenceEntries || [] : tidyTimetable(referenceEntries || []))) {
       const from = parseDateSafe(entry.start_date);
       const to = parseDateSafe(entry.end_date);
       const problem = !entry.title ? 'no title'
