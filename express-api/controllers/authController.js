@@ -33,7 +33,7 @@ const visitor = (req) => String(req.get('x-vercel-forwarded-for') || req.ip).spl
 const slow = (res) => res.status(429).json({ error: 'Too many tries. Please wait a few minutes and try again.' });
 
 // Keyed with a server secret: a copy of the database alone cannot be used to guess the 6 digits.
-const codeHash = (email, code) => createHmac('sha256', process.env.AUTH_SECRET || process.env.MONGO_URI || 'local')
+const codeHash = (email, code) => createHmac('sha256', process.env.AUTH_SECRET || process.env.MONGO_URI)
   .update(`code:${email}:${code}`).digest('hex');
 
 async function newCode(email, purpose, extra = {}) {
@@ -115,7 +115,7 @@ const login = handle(async (req, res) => {
   const user = await accountFor(email);
   if (!await passwords.verify(password, user?.passwordHash)) return res.status(401).json({ error: WRONG });
   await RateCount.deleteOne({ _id: windowOf(near, 15) });
-  await adopt(user).catch(() => {});
+  await adopt(user).catch((err) => console.error(`[auth] could not move old timetables for ${user._id}: ${err.message}`));
   await session.start(req, res, user._id);
   res.json({ user: view(user) });
 });

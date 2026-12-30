@@ -336,4 +336,14 @@ def extract_from_text(raw_text: str) -> ScheduleExtraction:
 
 def extract_from_pdf(pdf_bytes: bytes, filename: str = "document.pdf") -> ScheduleExtraction:
     from knowledge import pdf_utils
+    # A ruled timetable grid is read from its lines, exactly. Anything else goes on to the LLM.
+    try:
+        from .grid_timetable import read_grid_pdf
+        exact = read_grid_pdf(pdf_bytes)
+    except Exception as error:
+        print(f"[schedule_extractor] grid reader failed, using the normal path: {error!r}")
+        exact = None
+    if exact is not None:
+        print(f"[schedule_extractor] timetable grid read directly (no LLM): references={len(exact.reference_entries)}")
+        return exact
     return extract_from_text(pdf_utils.extract_text(pdf_bytes, filename))

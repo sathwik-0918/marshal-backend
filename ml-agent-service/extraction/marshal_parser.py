@@ -377,6 +377,10 @@ def _infer_type(activities: list, references: list) -> str:
 
 
 
+_SPORT_WORDS = re.compile(r"\b(?:match|tournament|finals?|semi ?final|quarter ?final|league|cricket|football|volleyball|"
+                          r"basketball|badminton|kabaddi|kho ?kho|chess|carrom|athletics|relay|throwball|table tennis|sports?)\b")
+
+
 def _read_context(lines: list) -> dict:
     found = {"org_name": "", "department": "", "academic_term": "", "location": ""}
     for line in lines:

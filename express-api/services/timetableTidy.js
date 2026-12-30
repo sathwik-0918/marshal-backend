@@ -16,7 +16,7 @@ const minutes = (time) => {
 function tidyTimetable(entries) {
   const weekly = (e) => e.entry_type === 'recurring_weekly' && e.weekday && minutes(e.start_time) !== null;
   // Only class timetables: they name teachers. A mess menu or hostel routine keeps its "Lunch".
-  if (entries.filter((e) => weekly(e) && tag(e, 'faculty')).length < 3) return entries;
+  if (!entries.some((e) => weekly(e) && tag(e, 'faculty'))) return entries;
 
   const same = (e) => [e.weekday, plain(e.title), plain(tag(e, 'section')), people(tag(e, 'faculty')), plain(e.venue)].join('|');
   const open = new Map();
@@ -26,10 +26,15 @@ function tidyTimetable(entries) {
     if (!weekly(entry)) { out.push(entry); continue; }
     if (BREAK.test(entry.title) && !tag(entry, 'faculty')) continue;
     const before = open.get(same(entry));
-    // Back to back (nothing between them, so never across lunch).
-    if (before && minutes(before.end_time) !== null && minutes(entry.start_time) <= minutes(before.end_time)) {
-      if ((minutes(entry.end_time) ?? 0) > minutes(before.end_time)) before.end_time = entry.end_time;
-      continue;
+    if (before && minutes(before.end_time) !== null && minutes(entry.end_time) !== null) {
+      const start = minutes(entry.start_time);
+      // The same cell listed twice.
+      if (start === minutes(before.start_time) && minutes(entry.end_time) === minutes(before.end_time)) continue;
+      // Exactly back to back (so never across lunch). Overlaps stay visible, to be checked.
+      if (start === minutes(before.end_time)) {
+        before.end_time = entry.end_time;
+        continue;
+      }
     }
     const copy = { ...entry };
     open.set(same(entry), copy);
