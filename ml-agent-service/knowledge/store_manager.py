@@ -12,6 +12,7 @@ from collections import OrderedDict
 from langchain_core.documents import Document
 
 from .embedding_pipeline import EmbeddingPipeline
+from .semantic import HybridStore
 from .vector_store import KeywordStore
 
 KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "..", "schedule_knowledge")
@@ -65,7 +66,7 @@ def get_store(schedule_id: str) -> KeywordStore:
         _cache.move_to_end(schedule_id)
         return _cache[schedule_id]
     try:
-        store = KeywordStore(_read(schedule_id))
+        store = HybridStore(_read(schedule_id))
     except Exception as error:
         # A database hiccup must not break the chat. Not cached, so it is retried.
         print(f"[knowledge] could not load documents for {schedule_id}: {error}")
