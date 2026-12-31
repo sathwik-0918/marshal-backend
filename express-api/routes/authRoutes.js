@@ -20,6 +20,8 @@ router.post('/reset/verify', auth.resetVerify);
 router.post('/logout', auth.logout);
 router.post('/logout-all', requireAuthentication, auth.logoutEverywhere);
 router.post('/password', requireAuthentication, auth.changePassword);
+router.get('/sessions', requireAuthentication, auth.listSessions);
+router.delete('/sessions/:id', requireAuthentication, auth.endSession);
 router.get('/google/start', auth.googleStart);
 router.get('/google/callback', auth.googleCallback);
 

@@ -59,6 +59,18 @@ def _distinct(values, gap=2.5):
     return out
 
 
+def _visible(words):
+    """Drop text printed twice in one place (an edited PDF keeps the old run under the new one),
+    or 'Dr. K. Shirisha Reddy' is read as two half-names."""
+    kept = []
+    for w in sorted(words, key=lambda w: -len(w[4])):
+        x, y = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        if not any(k[0] - 1 <= w[0] and w[2] <= k[2] + 1 and k[1] < y < k[3] and k[0] < x < k[2]
+                   and w[4] in k[4] for k in kept):
+            kept.append(w)
+    return kept
+
+
 def _text_in(words, x0, x1, y0, y1):
     """Words whose centre is inside the box, as lines."""
     inside = [w for w in words if x0 < (w[0] + w[2]) / 2 < x1 and y0 < (w[1] + w[3]) / 2 < y1]
@@ -106,7 +118,7 @@ def _hhmm(value):
 
 
 def _read_grid(page):
-    words = page.get_text("words")
+    words = _visible(page.get_text("words"))
     vertical, horizontal = _ruled_lines(page)
     days = [w for w in words if _DAY_WORD.match(w[4])]
     if len(days) < 4 or not vertical:
@@ -178,8 +190,8 @@ def _read_grid(page):
             else:
                 empty.extend((day, *times[g]) for g in group)
             group = []
-    top = min(y for _, y, _ in bands)
-    return {"cells": cells, "empty": empty, "grid_top": top, "grid_bottom": max(y for _, _, y in bands),
+    bottom = max(y for _, _, y in bands)
+    return {"cells": cells, "empty": empty, "subjects": _read_subjects(words, vertical, horizontal, bottom),
             "text": page.get_text("text")}
 
 
@@ -206,26 +218,32 @@ def _teachers(cell):
     return names
 
 
-def _read_subjects(page, grid_bottom):
-    for table in page.find_tables().tables:
-        if table.bbox[1] < grid_bottom - 2:
+def _read_subjects(words, vertical, horizontal, grid_bottom):
+    """The subject and teacher table under the grid, read from its own ruled lines.
+
+    Not page.find_tables(): it joins this table to the grid on some pages (and differently
+    between library versions), and the teachers of a whole section then go missing.
+    """
+    heads = [w for w in words if w[1] > grid_bottom and w[4].lower().startswith("faculty")]
+    for head in sorted(heads, key=lambda w: w[1]):
+        middle = (head[1] + head[3]) / 2
+        xs = _distinct([x for x, top, bottom in vertical if top - 1 <= middle <= bottom + 1])
+        left = [x for x in xs if x < (head[0] + head[2]) / 2]
+        right = [x for x in xs if x > (head[0] + head[2]) / 2]
+        if len(left) < 2 or not right:
             continue
-        data = table.extract()
-        if not any("faculty" in str(cell or "").lower() for cell in data[0]):
-            continue
+        first, teachers_left, teachers_right = left[0], left[-1], right[0]
+        centre = (teachers_left + teachers_right) / 2
+        ys = _distinct([y for y, x0, x1 in horizontal if x0 - 2 <= centre <= x1 + 2 and y > middle])
         subjects = []
-        for row in data[1:]:
-            cells = [re.sub(r"\s+", " ", c).strip() for c in row[:-1] if c and c.strip()]
-            cells = [c for c in cells if not re.fullmatch(r"\d{2}[A-Z]{2}\d{3,4}[A-Z]?", c.replace(" ", ""))]
-            if not cells:
-                continue
-            name, teachers = cells[-1], _teachers(row[-1])
-            # A tall row can be read as two: 'Advanced English ... Skills' then 'Lab(AECS Lab)'.
-            if (not teachers and subjects and _abbreviations(name) and not _abbreviations(subjects[-1]["name"])):
-                subjects[-1]["name"] += f" {name}"
-                continue
-            subjects.append({"name": name, "teachers": teachers})
-        return subjects
+        for top, bottom in zip(ys, ys[1:]):
+            name = " ".join(_text_in(words, first, teachers_left, top, bottom))
+            name = re.sub(r"\b\d{2}[A-Z]{2}\d{3,4}[A-Z]?\b", "", name).strip()
+            if name:
+                cell = "\n".join(_text_in(words, teachers_left, teachers_right, top, bottom))
+                subjects.append({"name": name, "teachers": _teachers(cell)})
+        if subjects:
+            return subjects
     return []
 
 
@@ -314,7 +332,6 @@ def read_grid_pdf(pdf_bytes: bytes):
                 if page.get_text("text").strip():
                     skipped.append(number)
                 continue
-            grid["subjects"] = _read_subjects(page, grid["grid_bottom"])
             sections.append(grid)
     if not sections:
         return None
@@ -330,7 +347,7 @@ def read_grid_pdf(pdf_bytes: bytes):
     for name, count in spellings.most_common():
         best.setdefault(_sound(name), name)
 
-    entries, notes, incharges, years, unknown = [], [], [], set(), []
+    entries, notes, incharges, years, unknown, unread = [], [], [], set(), [], []
     for s in sections:
         text = s["text"]
         letter = _first(r"Section\s*[:\-]?\s*([A-Z])\b", text)
@@ -350,7 +367,7 @@ def read_grid_pdf(pdf_bytes: bytes):
             label = _LAB_NO.sub("", raw).strip() if lab_numbers else raw
             subject = _match(label, s["subjects"])
             teachers = list(dict.fromkeys(best[_sound(n)] for n in subject["teachers"])) if subject else []
-            if not subject:
+            if not teachers:
                 unknown.append(f"{where}: {label}")
             if lab_numbers:
                 venue = "Lab No:" + re.sub(r"\s+", "", lab_numbers.group(1)).strip(",")
@@ -360,6 +377,8 @@ def read_grid_pdf(pdf_bytes: bytes):
             entries.append(ExtractedReferenceEntry(
                 title=_title_for(label, subject, acronyms), entry_type="recurring_weekly", weekday=day,
                 start_time=_hhmm(start), end_time=_hhmm(end), venue=venue, metadata=metadata))
+        if not any(n for subject in s["subjects"] for n in subject["teachers"]):
+            unread.append(where)
         for day, start, end in s["empty"]:
             notes.append(f"{where}: {day} {_hhmm(start)}-{_hhmm(end)} is empty in the document.")
 
@@ -384,8 +403,12 @@ def read_grid_pdf(pdf_bytes: bytes):
     whole = sections[0]["text"]
     term = _first(r"(B\.?\s*Tech[^\n]*?(?:SEM|Semester))", whole)
     warning = []
-    if unknown:
-        warning.append(f"No teacher was found for: {'; '.join(sorted(set(unknown))[:8])}.")
+    if unread:
+        warning.append(f"INCOMPLETE: the teacher table could not be read for {', '.join(unread)}. "
+                       "Do not create this timetable without checking.")
+    missing = sorted({u for u in unknown if u.split(":")[0] not in unread})
+    if missing:  # every one of them: a shortened list looks complete
+        warning.append(f"No teacher was found for: {'; '.join(missing)}.")
     if skipped:
         warning.append(f"Page {', '.join(map(str, skipped))} had no timetable grid and was not read.")
     return ScheduleExtraction(

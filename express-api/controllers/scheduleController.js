@@ -1,6 +1,14 @@
+const mongoose = require('mongoose');
 const Schedule = require('../models/Schedule');
 const Activity = require('../models/Activity');
+const AssistantTurn = require('../models/AssistantTurn');
 const AuditLog = require('../models/AuditLog');
+const DayChange = require('../models/DayChange');
+const Notification = require('../models/Notification');
+const PendingInvite = require('../models/PendingInvite');
+const Person = require('../models/Person');
+const Proposal = require('../models/Proposal');
+const ReferenceEntry = require('../models/ReferenceEntry');
 const { serializeSchedule } = require('../utils/serialize');
 const { generateAccessCode } = require('../services/accessCode');
 
@@ -35,10 +43,11 @@ async function listMySchedules(req, res, next) {
 
 async function discoverPublicSchedules(req, res, next) {
   try {
-    const { search } = req.query;
+    const search = String(req.query.search || '').trim().slice(0, 80);
     const filter = { visibility: 'public', status: { $ne: 'archived' } };
-    if (search) filter.name = { $regex: search, $options: 'i' };
-    const schedules = await Schedule.find(filter).sort({ startDate: 1 }).limit(50);
+    // Typed text is matched as it is, never run as a pattern.
+    if (search) filter.name = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    const schedules = await Schedule.find(filter).sort({ createdAt: -1 }).limit(100);
     res.json(schedules.map((s) => serializeSchedule(s, null))); // no auth on this route at all — always public shape
   } catch (err) {
     next(err);
@@ -57,10 +66,16 @@ async function updateSchedule(req, res, next) {
   try {
     const allowedFields = ['name', 'description', 'category', 'visibility', 'startDate', 'endDate', 'location', 'status'];
     const before = req.schedule.toObject();
+    const { visibility } = req.body;
+    if (visibility !== undefined && visibility !== req.schedule.visibility && req.scheduleRole !== 'owner') {
+      return res.status(403).json({ error: 'Only the owner can choose who sees this timetable.' });
+    }
 
     allowedFields.forEach((field) => {
       if (req.body[field] !== undefined) req.schedule[field] = req.body[field];
     });
+    // A timetable made public has no access code; it needs one once it is private again.
+    if (req.schedule.visibility !== 'public' && !req.schedule.accessCode) req.schedule.accessCode = generateAccessCode();
     req.schedule.currentVersion += 1;
     await req.schedule.save();
 
@@ -75,24 +90,31 @@ async function updateSchedule(req, res, next) {
   }
 }
 
+// Everything stored for a timetable, by the schedule's id.
+const BELONGINGS = [Activity, AssistantTurn, DayChange, Notification, PendingInvite, Person, Proposal, ReferenceEntry, AuditLog];
+
+// Delete means delete. The timetable itself goes last, so if anything fails part way
+// it is still listed and deleting it again finishes the job.
 async function deleteSchedule(req, res, next) {
   try {
-    // Soft delete. Hard-deleting would orphan every existing AuditLog
-    // entry's scheduleId AND leave no record of the deletion itself —
-    // the one event most worth a permanent trace of.
-    const before = req.schedule.toObject();
-    req.schedule.status = 'archived';
-    req.schedule.currentVersion += 1;
-    await req.schedule.save();
-
-    await AuditLog.create({
-      scheduleId: req.schedule._id, action: 'schedule_archived', performedBy: req.user._id,
-      oldVersion: before.currentVersion, newVersion: req.schedule.currentVersion, before, after: req.schedule.toObject(),
-    });
-
-    res.json(req.schedule); // 200 + archived schedule, not 204 — see note below
+    const id = req.schedule._id;
+    for (const Model of BELONGINGS) await Model.deleteMany({ scheduleId: id });
+    await Schedule.updateMany({ linkedIds: id }, { $pull: { linkedIds: id } });
+    await removeNotes(String(id)).catch((err) => console.error(`[delete] notes of ${id} stayed: ${err.message}`));
+    await AuditLog.create({ scheduleId: id, action: 'schedule_deleted', performedBy: req.user._id, before: { name: req.schedule.name } });
+    await Schedule.deleteOne({ _id: id });
+    res.json({ deleted: true });
   } catch (err) {
     next(err);
+  }
+}
+
+// Text the assistant learned from an upload. The ML service keeps it in the same cluster,
+// in the database named in MONGO_URI, or "marshal" when the address names none.
+async function removeNotes(scheduleId) {
+  const client = mongoose.connection.getClient();
+  for (const db of [mongoose.connection.db, client.db('marshal')]) {
+    await db.collection('knowledge_chunks').deleteMany({ schedule_id: scheduleId });
   }
 }
 

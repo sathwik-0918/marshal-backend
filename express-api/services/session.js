@@ -4,8 +4,8 @@ const Session = require('../models/Session');
 const User = require('../models/User');
 
 const DAY = 86400000;
-const IDLE = 14 * DAY; // unused this long: signed out
-const LONGEST = 90 * DAY; // signed out after this even if used daily
+const IDLE = 30 * DAY; // unused this long: signed out
+const LONGEST = 180 * DAY; // signed out after this even if used daily
 
 const siteUrl = () => String(process.env.CLIENT_ORIGIN || 'http://localhost:5173').split(',')[0].trim().replace(/\/+$/, '');
 const secure = () => siteUrl().startsWith('https://');
@@ -24,11 +24,13 @@ function setCookie(res, base, value, maxAgeSeconds) {
 
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 
+const agentOf = (req) => String(req.headers['user-agent'] || '').slice(0, 300);
+
 async function start(req, res, userId) {
   await end(req, res); // never reuse a session that existed before signing in
   const id = randomBytes(16).toString('hex');
   const secret = randomBytes(32).toString('base64url');
-  await Session.create({ _id: id, userId, secretHash: sha(secret), expiresAt: new Date(Date.now() + IDLE) });
+  await Session.create({ _id: id, userId, secretHash: sha(secret), agent: agentOf(req), expiresAt: new Date(Date.now() + IDLE) });
   setCookie(res, 'sid', `${id}.${secret}`, LONGEST / 1000);
 }
 
@@ -39,8 +41,10 @@ async function find(req) {
   const now = Date.now();
   if (!session || session.expiresAt.getTime() <= now || session.createdAt.getTime() + LONGEST <= now) return null;
   if (!timingSafeEqual(Buffer.from(sha(secret)), Buffer.from(session.secretHash))) return null;
-  if (now - session.seenAt.getTime() > 3600000) { // one write an hour is enough
-    await Session.updateOne({ _id: id }, { seenAt: new Date(now), expiresAt: new Date(now + IDLE) });
+  // One write an hour is enough; sessions made before devices were listed get named at once.
+  const agent = agentOf(req);
+  if (now - session.seenAt.getTime() > 3600000 || (!session.agent && agent)) {
+    await Session.updateOne({ _id: id }, { seenAt: new Date(now), expiresAt: new Date(now + IDLE), ...(agent && { agent }) });
   }
   return session;
 }

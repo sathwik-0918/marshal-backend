@@ -2,6 +2,7 @@ const { createHmac, randomInt } = require('crypto');
 const RateCount = require('../models/RateCount');
 const AuthCode = require('../models/AuthCode');
 const User = require('../models/User');
+const Session = require('../models/Session');
 const session = require('../services/session');
 const passwords = require('../services/password');
 const google = require('../services/google');
@@ -156,6 +157,22 @@ const logoutEverywhere = handle(async (req, res) => {
   res.json({ ok: true });
 });
 
+const listSessions = handle(async (req, res) => {
+  const rows = await Session.find({ userId: req.user._id, expiresAt: { $gt: new Date() } }).sort({ seenAt: -1 }).limit(50).lean();
+  res.json({
+    sessions: rows.map((s) => ({
+      id: s._id, agent: s.agent || '', signedInAt: s.createdAt, lastSeenAt: s.seenAt, current: s._id === req.sessionId,
+    })),
+  });
+});
+
+const endSession = handle(async (req, res) => {
+  const id = String(req.params.id);
+  if (id === req.sessionId) await session.end(req, res);
+  else await Session.deleteOne({ _id: id, userId: req.user._id }); // only your own devices
+  res.json({ ok: true, current: id === req.sessionId });
+});
+
 const changePassword = handle(async (req, res) => {
   if (await tooMany(`change:${req.user._id}`, 8, 15)) return slow(res);
   const user = await User.findById(req.user._id).select('+passwordHash');
@@ -214,5 +231,5 @@ const googleCallback = handle(async (req, res) => {
 
 module.exports = {
   options, me, signupStart, signupVerify, login, resetStart, resetVerify, logout, logoutEverywhere,
-  changePassword, rename, googleStart, googleCallback,
+  changePassword, rename, googleStart, googleCallback, listSessions, endSession,
 };
