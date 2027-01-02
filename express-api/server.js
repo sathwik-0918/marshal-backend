@@ -21,7 +21,8 @@ app.use((req, res, next) => {
   res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
   next();
 });
-app.use(express.json({ limit: '2mb' }));
+// The website never compresses what it sends, so compressed bodies are refused unread.
+app.use(express.json({ limit: '2mb', inflate: false }));
 app.use(csrf);
 app.use(jobs.track);
 

@@ -3,10 +3,6 @@ from agent.state import AgentState
 from agent import nodes
 
 
-def _route_to_ml_or_plan(state: AgentState) -> str:
-    return "get_ml_prediction" if state.get("relevant_activities") else "plan_changes"
-
-
 def route_after_intent(state: AgentState) -> str:
     intent = state["intent"]
     if intent == "general_chat":
@@ -25,12 +21,12 @@ def route_after_intent(state: AgentState) -> str:
 def route_after_understand(state: AgentState) -> str:
     if state["understood"].get("needs_knowledge"):
         return "retrieve"
-    return _route_to_ml_or_plan(state)
+    return "plan_changes"
 
 
 def route_after_grade(state: AgentState) -> str:
     if state.get("grade_passed") or state["generation_count"] >= 2:
-        return _route_to_ml_or_plan(state)
+        return "plan_changes"
     return "rewrite"
 
 
@@ -46,7 +42,6 @@ def build_graph():
     builder.add_node("retrieve", nodes.retrieve)
     builder.add_node("grade", nodes.grade)
     builder.add_node("rewrite", nodes.rewrite)
-    builder.add_node("get_ml_prediction", nodes.get_ml_prediction)
     builder.add_node("plan_changes", nodes.plan_changes)
     builder.add_node("validate_proposal", nodes.validate_proposal)
     builder.add_node("annotate_rules", nodes.annotate_rules)
@@ -67,17 +62,14 @@ def build_graph():
 
     builder.add_conditional_edges("understand_request", route_after_understand, {
         "retrieve": "retrieve",
-        "get_ml_prediction": "get_ml_prediction",
         "plan_changes": "plan_changes",
     })
     builder.add_edge("retrieve", "grade")
     builder.add_conditional_edges("grade", route_after_grade, {
-        "get_ml_prediction": "get_ml_prediction",
         "plan_changes": "plan_changes",
         "rewrite": "rewrite",
     })
     builder.add_edge("rewrite", "retrieve")
-    builder.add_edge("get_ml_prediction", "plan_changes")
     builder.add_edge("plan_changes", "validate_proposal")
     builder.add_edge("validate_proposal", "annotate_rules")
     builder.add_edge("annotate_rules", END)
@@ -104,7 +96,6 @@ def run_agent(schedule_id: str, schedule_name: str, activities: list, raw_messag
         "sources": [],
         "generation_count": 0,
         "grade_passed": False,
-        "ml_predictions": {},
         "proposal": None,
         "validated": False,
         "timetable_spec": timetable_spec,

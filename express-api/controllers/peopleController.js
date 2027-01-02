@@ -3,7 +3,7 @@ const { parse } = require('csv-parse/sync');
 const Person = require('../models/Person');
 const PendingInvite = require('../models/PendingInvite');
 const User = require('../models/User');
-const { emailReady, ANY_CASE } = require('../services/notify');
+const { emailNotices, ANY_CASE } = require('../services/notify');
 const college = require('../services/college');
 
 const TYPES = Person.schema.path('type').enumValues;
@@ -35,7 +35,7 @@ async function list(req, res, next) {
       PendingInvite.find({ scheduleId }).select('email').lean(),
     ]);
     const waiting = new Set(invited.map((i) => i.email));
-    res.json({ people: people.map((p) => ({ ...p, joined: !waiting.has(p.email) })), emailOn: emailReady() });
+    res.json({ people: people.map((p) => ({ ...p, joined: !waiting.has(p.email) })), emailOn: emailNotices() });
   } catch (err) {
     next(err);
   }

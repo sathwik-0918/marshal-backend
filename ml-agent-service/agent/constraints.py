@@ -299,34 +299,10 @@ def describe_evaluation(ev, items):
     return warnings, notes
 
 
-def ml_overrun_notes(ev, items, ml):
-    notes = []
-    final = ev["final"]
-    for aid in ev["changed_ids"]:
-        pred = ml.get(aid)
-        it = items[aid]
-        if not pred or final[aid]["cancelled"]:
-            continue
-        extra = int(pred.get("predicted_duration_minutes", it.minutes)) - it.minutes
-        if extra < 15:
-            continue
-        end = final[aid]["start"] + timedelta(minutes=it.minutes)
-        keys = keys_for(final[aid]["venue"], it.resources)
-        for bid, b in items.items():
-            if bid == aid or final[bid]["cancelled"]:
-                continue
-            if not (keys & keys_for(final[bid]["venue"], b.resources)):
-                continue
-            if end <= final[bid]["start"] < end + timedelta(minutes=extra):
-                notes.append(f"{it.title} is predicted to run about {extra} min long and could overlap {b.title}")
-                break
-    return notes
-
-
-def risk_level(warnings, ev, has_ml_notes=False) -> str:
+def risk_level(warnings, ev) -> str:
     if warnings:
         return "high"
     if (ev["cancelled_ids"] or ev["has_venue_change"] or len(ev["changed_ids"]) > 3
-            or ev["max_shift_minutes"] >= 30 or has_ml_notes):
+            or ev["max_shift_minutes"] >= 30):
         return "medium"
     return "low"

@@ -8,6 +8,8 @@ const ANY_CASE = { locale: 'en', strength: 2 };
 const emailReady = () => Boolean(process.env.BREVO_API_KEY
   ? process.env.EMAIL_FROM : process.env.SMTP_USER && process.env.SMTP_PASS);
 let mailer;
+// Email is for sign-in codes only. Set EMAIL_NOTICES=on to email timetable changes as well.
+const emailNotices = () => process.env.EMAIL_NOTICES === 'on' && emailReady();
 
 async function sendByWeb(bcc, subject, text) {
   const from = { name: 'MARSHAL', email: process.env.EMAIL_FROM };
@@ -60,10 +62,10 @@ async function notifyPeople(schedule, actorId, message, sections = []) {
       await Notification.insertMany(userIds.map((userId) => ({ userId, scheduleId: schedule._id, type: 'schedule_change', message: `${schedule.name}: ${message}` })));
     }
     const to = people.filter((p) => !unaffected(p)).map((p) => p.email);
-    if (emailReady() && to.length) sendEmails(to, `${schedule.name}: timetable update`, message).catch((err) => console.error('[email]', err.message));
+    if (emailNotices() && to.length) sendEmails(to, `${schedule.name}: timetable update`, message).catch((err) => console.error('[email]', err.message));
   } catch (err) {
     console.error('[notify]', err.message);
   }
 }
 
-module.exports = { notifyPeople, emailReady, sendOne, ANY_CASE };
+module.exports = { notifyPeople, emailReady, emailNotices, sendOne, ANY_CASE };

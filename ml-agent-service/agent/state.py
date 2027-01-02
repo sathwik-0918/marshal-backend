@@ -18,8 +18,6 @@ class AgentState(TypedDict):
     generation_count: int
     grade_passed: bool
 
-    ml_predictions: dict
-
     proposal: Optional[dict]
     validated: bool
 

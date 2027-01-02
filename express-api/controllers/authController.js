@@ -1,4 +1,4 @@
-const { createHmac, randomInt } = require('crypto');
+const { createHash, createHmac, randomInt, timingSafeEqual } = require('crypto');
 const RateCount = require('../models/RateCount');
 const AuthCode = require('../models/AuthCode');
 const User = require('../models/User');
@@ -30,8 +30,29 @@ async function tooMany(key, max, minutes) {
   ).lean();
   return row.n > max;
 }
-const visitor = (req) => String(req.get('x-vercel-forwarded-for') || req.ip).split(',')[0].trim();
+// The website's host tells us the visitor's address, but someone calling this server directly
+// can type any address. With ORIGIN_SECRET set (here and on Vercel) the address is believed only
+// when the request came through the website; all direct callers share one small limit.
+const digest = (v) => createHash('sha256').update(v).digest();
+function visitor(req) {
+  const secret = process.env.ORIGIN_SECRET;
+  if (secret && !timingSafeEqual(digest(String(req.get('x-origin-secret') || '')), digest(secret))) return 'direct';
+  return String(req.get('x-vercel-forwarded-for') || req.ip).split(',')[0].trim();
+}
 const slow = (res) => res.status(429).json({ error: 'Too many tries. Please wait a few minutes and try again.' });
+
+// Limits for asking for a code: per address being emailed, and per person asking.
+async function tooManyCodes(req, email) {
+  const who = visitor(req);
+  return await tooMany(`code:${email}`, 5, 60) || await tooMany(`code-day:${email}`, 12, 1440)
+    || await tooMany(`codes:${who}`, 15, 60) || tooMany(`codes-day:${who}`, 40, 1440);
+}
+
+// The free mail plan sends 300 a day; stopping short of it avoids codes that arrive too late.
+const MAIL_DAY = 250;
+const mailSpent = async () => ((await RateCount.findById(windowOf('mail', 1440)).lean())?.n || 0) >= MAIL_DAY;
+const countMail = () => tooMany('mail', MAIL_DAY, 1440);
+const NO_MORE = 'No more codes can be emailed today. Please try again tomorrow.';
 
 // Keyed with a server secret: a copy of the database alone cannot be used to guess the 6 digits.
 const codeHash = (email, code) => createHmac('sha256', process.env.AUTH_SECRET || process.env.MONGO_URI)
@@ -59,7 +80,8 @@ async function useCode(email, purpose, code) {
 
 const letter = (code) => `Your MARSHAL code is ${code}\n\nIt works for ${CODE_MINUTES} minutes. If you did not ask for it, ignore this message.`;
 const BAD_CODE = 'That code is not right or has expired. Check the latest email, or ask for a new code.';
-const NO_EMAIL = 'This server cannot send codes yet. Please use "Continue with Google", or ask the organiser.';
+const orGoogle = () => (google.enabled() ? ' You can also use "Continue with Google".' : '');
+const noEmail = () => `This server cannot send codes yet. Please ask the organiser.${orGoogle()}`;
 const SENT = 'If that address can receive it, a 6-digit code is on its way. Check spam too.';
 
 const handle = (work) => async (req, res, next) => {
@@ -76,12 +98,13 @@ const me = handle(async (req, res) => {
 const signupStart = handle(async (req, res) => {
   const email = cleanEmail(req.body.email);
   const name = cleanName(req.body.name);
-  if (!emailReady()) return res.status(503).json({ error: NO_EMAIL });
+  if (!emailReady()) return res.status(503).json({ error: noEmail() });
   if (!name) return res.status(400).json({ error: 'Please enter your name.' });
   if (!isEmail(email)) return res.status(400).json({ error: 'That email address does not look right.' });
   const problem = await passwords.problem(req.body.password, email);
   if (problem) return res.status(400).json({ error: problem });
-  if (await tooMany(`code:${email}`, 5, 60) || await tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
+  if (await tooManyCodes(req, email)) return slow(res);
+  if (await mailSpent()) return res.status(429).json({ error: NO_MORE });
   const passwordHash = await passwords.hash(req.body.password);
   const existing = await accountFor(email);
   // Same reply either way, so nobody can find out who has an account here.
@@ -89,10 +112,11 @@ const signupStart = handle(async (req, res) => {
     ? ['You already have a MARSHAL account', 'Someone tried to sign up with this email. You already have an account: sign in, or choose "Forgot password".']
     : ['Your MARSHAL code', letter(await newCode(email, 'signup', { name, passwordHash }))];
   try {
+    await countMail();
     await sendOne(email, subject, text);
   } catch (err) {
     console.error('[email]', err.message);
-    return res.status(503).json({ error: 'We could not send the email just now. Try again in a minute, or use "Continue with Google".' });
+    return res.status(503).json({ error: `We could not send the email just now. Try again in a minute.${orGoogle()}` });
   }
   res.json({ message: SENT });
 });
@@ -123,11 +147,13 @@ const login = handle(async (req, res) => {
 
 const resetStart = handle(async (req, res) => {
   const email = cleanEmail(req.body.email);
-  if (!emailReady()) return res.status(503).json({ error: NO_EMAIL });
+  if (!emailReady()) return res.status(503).json({ error: noEmail() });
   if (!isEmail(email)) return res.status(400).json({ error: 'That email address does not look right.' });
-  if (await tooMany(`code:${email}`, 5, 60) || await tooMany(`codes:${visitor(req)}`, 30, 60)) return slow(res);
+  if (await tooManyCodes(req, email)) return slow(res);
+  if (await mailSpent()) return res.status(429).json({ error: NO_MORE });
   if (await accountFor(email)) {
     const code = await newCode(email, 'reset');
+    await countMail();
     // Not awaited, so the reply takes the same time whether or not the account exists.
     sendOne(email, 'Your MARSHAL code', letter(code)).catch((err) => console.error('[email]', err.message));
   }

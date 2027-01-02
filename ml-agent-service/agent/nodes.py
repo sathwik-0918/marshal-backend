@@ -3,7 +3,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from agent.state import AgentState
 from agent.scope_resolver import resolve_affected_activities
-from agent.time_utils import parse_datetime, local_date, local_now, SCHEDULE_TZ, fmt_local
+from agent.time_utils import parse_datetime, local_date, local_now, fmt_local
 from agent import constraints as C
 from agent import planner as P
 from schemas import IntentExtraction, IntentRoute, QuerySpec, RuleNotes
@@ -317,27 +317,6 @@ def rewrite(state: AgentState) -> dict:
     return {"rewritten_query": rewritten}
 
 
-def get_ml_prediction(state: AgentState) -> dict:
-    predictions = {}
-    from ml import predictor  # loaded on first use: scikit-learn is heavy for a small server
-    for activity in state.get("relevant_activities") or []:
-        try:
-            local = parse_datetime(activity["scheduledStart"]).astimezone(SCHEDULE_TZ)
-            predictions[activity["_id"]] = predictor.predict(
-                activity_type=activity.get("activityType") or "session",
-                venue=activity["venue"],
-                scheduled_duration=activity["durationMinutes"],
-                num_people=len(activity.get("stakeholders", [])) or 10,
-                time_of_day=local.hour,
-                stakeholder_past_delay_rate=0.3,
-                day_of_event=1,
-                is_weekend=1 if local.weekday() >= 5 else 0,
-            )
-        except Exception as error:
-            print(f"[get_ml_prediction] skipped {activity.get('title')}: {error}")
-    return {"ml_predictions": predictions}
-
-
 def plan_changes(state: AgentState) -> dict:
     _emit(state, "plan_changes", "active", "Working out valid options")
     understood = state.get("understood") or {}
@@ -394,7 +373,6 @@ def validate_proposal(state: AgentState) -> dict:
     affected = [items[i] for i in affected_ids if i in items]
     intent = P.intent_from_understood(state.get("understood") or {}, items)
     blocked = P.build_blocked(intent, affected)
-    ml = state.get("ml_predictions") or {}
 
     checked = []
     for opt in proposal.get("options", []):
@@ -402,15 +380,13 @@ def validate_proposal(state: AgentState) -> dict:
         removed = len(opt["changes"]) - len(scoped)
         ev = C.evaluate_option(scoped, items, blocked)
         warnings, notes = C.describe_evaluation(ev, items)
-        ml_notes = C.ml_overrun_notes(ev, items, ml)
-        notes.extend(ml_notes)
         if removed:
             notes.append(f"{removed} change(s) outside the affected activities were discarded")
         conflict_ids = sorted({i for pair in ev["new_pairs"] for i in pair})
         checked.append({
             **opt,
             "changes": scoped,
-            "risk": C.risk_level(warnings, ev, bool(ml_notes)),
+            "risk": C.risk_level(warnings, ev),
             "checks": {"warnings": warnings, "notes": notes, "conflict_activity_ids": conflict_ids},
         })
 
