@@ -53,7 +53,8 @@ function requireReadAccess(req, res, next) {
 function requireRole(minRole) {
   return (req, res, next) => {
     const role = getMembership(req.schedule, req.user?._id);
-    if (!role || ROLE_RANK[role] < ROLE_RANK[minRole]) {
+    // Written this way round so a missing or unknown role is refused.
+    if (!(ROLE_RANK[role] >= ROLE_RANK[minRole])) {
       return res.status(403).json({ error: `Requires ${minRole} role or higher on this schedule` });
     }
     req.scheduleRole = role;

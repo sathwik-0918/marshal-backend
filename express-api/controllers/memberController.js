@@ -5,22 +5,29 @@ const { addPendingInvite } = require('../services/pendingInvites');
 const { ROLE_RANK } = require('../middleware/scheduleAccess');
 const Person = require('../models/Person');
 const college = require('../services/college');
+const { ANY_CASE } = require('../services/notify');
 
-// A year coordinator may change or remove only students of their own years.
-async function outsideYears(req, userId) {
+// A year coordinator may add, change or remove only students of their own years.
+async function notMyStudent(req, email) {
   const scope = college.editableYears(req);
   if (!scope) return false;
-  const user = await User.findById(userId).select('email').lean();
-  const person = user && await Person.findOne({ scheduleId: req.schedule._id, email: user.email.toLowerCase() }).lean();
+  const person = email && await Person.findOne({ scheduleId: req.schedule._id, email: email.toLowerCase() }).lean();
   return !(person?.type === 'Student' && college.withinScope(scope, [person.section]));
+}
+async function outsideYears(req, userId) {
+  if (!college.editableYears(req)) return false;
+  const user = await User.findById(userId).select('email').lean();
+  return notMyStudent(req, user?.email);
 }
 const NOT_YOURS = 'You can change or remove only students of the years you coordinate.';
 
 async function listMembers(req, res, next) {
   try {
-    await req.schedule.populate('members.userId', 'name email avatarUrl');
-    const pending = await PendingInvite.find({ scheduleId: req.schedule._id, activityIds: { $size: 0 } });
-    res.json({ members: req.schedule.members, pending });
+    // Email addresses and waiting invitations are only for those who run the timetable.
+    const manages = ROLE_RANK[req.scheduleRole] >= ROLE_RANK.manager;
+    await req.schedule.populate('members.userId', manages ? 'name email avatarUrl' : 'name avatarUrl');
+    const pending = manages ? await PendingInvite.find({ scheduleId: req.schedule._id, activityIds: { $size: 0 } }) : [];
+    res.json({ members: req.schedule.members.filter((m) => m.userId), pending });
   } catch (err) {
     next(err);
   }
@@ -28,8 +35,11 @@ async function listMembers(req, res, next) {
 
 async function addMember(req, res, next) {
   try {
-    const { email, role } = req.body;
-    if (!email || !role) return res.status(400).json({ error: 'email and role are required' });
+    const { role } = req.body;
+    const email = String(req.body.email || '').trim().toLowerCase();
+    if (!email || !role) return res.status(400).json({ error: 'Enter an email address and choose a role.' });
+    if (!Object.keys(ROLE_RANK).includes(role)) return res.status(400).json({ error: 'Invalid role' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Enter a full email address, like name@example.com.' });
 
     const elevated = role === 'owner' || role === 'manager';
     const requesterRole = req.schedule.members.find((m) => m.userId.equals(req.user._id))?.role;
@@ -39,7 +49,10 @@ async function addMember(req, res, next) {
 
     const years = role === 'manager'
       ? [].concat(req.body.years || []).map(String).filter((y) => /^[1-4]$/.test(y)) : [];
-    const existingUser = await User.findOne({ email: email.toLowerCase().trim() });
+    if (await notMyStudent(req, email)) {
+      return res.status(403).json({ error: 'You can add only students of the years you coordinate. Add them first under "People and notifications".' });
+    }
+    const existingUser = await User.findOne({ email }).collation(ANY_CASE);
 
     if (existingUser) {
       const member = req.schedule.members.find((m) => m.userId.equals(existingUser._id));

@@ -58,12 +58,20 @@ async function save(req, res, next) {
       const existing = await Person.find({ scheduleId, email: { $in: good.map((p) => p.email) } }).lean();
       if (outsideScope(scope, [...good, ...existing])) return res.status(403).json({ error: notYours(scope) });
     }
+    const emails = good.map((p) => p.email);
+    const users = await User.find({ email: { $in: emails } }).collation(ANY_CASE).select('email').lean();
+    const userId = new Map(users.map((u) => [u.email.toLowerCase(), u._id]));
+    // A year coordinator cannot list a teacher as a student, which would change what that teacher is told.
+    if (scope) {
+      const staff = new Set(req.schedule.members.filter((m) => m.role === 'owner' || m.role === 'manager').map((m) => String(m.userId)));
+      const invited = await PendingInvite.findOne({ scheduleId, email: { $in: emails }, role: { $in: ['owner', 'manager'] } }).select('email').lean();
+      const taken = emails.find((e) => staff.has(String(userId.get(e)))) || invited?.email;
+      if (taken) return res.status(403).json({ error: `${taken} helps run this timetable, so only the owner or a full manager can add them here.` });
+    }
     await Person.bulkWrite(good.map((p) => ({ updateOne: { filter: { scheduleId, email: p.email }, update: { $set: p }, upsert: true } })));
 
     // Existing accounts get access now. Others get it when they first sign in.
     const role = canManage ? 'manager' : 'stakeholder';
-    const users = await User.find({ email: { $in: good.map((p) => p.email) } }).collation(ANY_CASE).select('email').lean();
-    const userId = new Map(users.map((u) => [u.email.toLowerCase(), u._id]));
     const invites = [];
     for (const { email } of good) {
       const id = userId.get(email);
@@ -76,6 +84,8 @@ async function save(req, res, next) {
       else if (canManage && member.role !== 'owner') member.role = 'manager';
     }
     if (invites.length) await PendingInvite.bulkWrite(invites);
+    // Someone already invited who is now allowed to manage gets that too.
+    if (canManage) await PendingInvite.updateMany({ scheduleId, email: { $in: emails }, role: { $in: ['stakeholder', 'viewer'] } }, { $set: { role: 'manager' } });
     await req.schedule.save();
     res.status(201).json({ saved: good.length, skipped: people.length - good.length });
   } catch (err) {

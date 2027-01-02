@@ -11,6 +11,7 @@ const Proposal = require('../models/Proposal');
 const ReferenceEntry = require('../models/ReferenceEntry');
 const { serializeSchedule } = require('../utils/serialize');
 const { generateAccessCode } = require('../services/accessCode');
+const { getMembership } = require('../middleware/scheduleAccess');
 
 async function createSchedule(req, res, next) {
   try {
@@ -35,7 +36,7 @@ async function createSchedule(req, res, next) {
 async function listMySchedules(req, res, next) {
   try {
     const schedules = await Schedule.find({ 'members.userId': req.user._id }).sort({ updatedAt: -1 });
-    res.json(schedules); // every result is a schedule the caller already belongs to — no redaction needed
+    res.json(schedules.map((s) => serializeSchedule(s, getMembership(s, req.user._id), req.user._id)));
   } catch (err) {
     next(err);
   }
@@ -56,7 +57,7 @@ async function discoverPublicSchedules(req, res, next) {
 
 async function getSchedule(req, res) {
   res.json({
-    schedule: serializeSchedule(req.schedule, req.scheduleRole),
+    schedule: serializeSchedule(req.schedule, req.scheduleRole, req.user?._id),
     viewerRole: req.scheduleRole,
     viewerId: req.user?._id ?? null, // the frontend's "My Schedule" filter needs this to match against stakeholders
   });
@@ -69,6 +70,13 @@ async function updateSchedule(req, res, next) {
     const { visibility } = req.body;
     if (visibility !== undefined && visibility !== req.schedule.visibility && req.scheduleRole !== 'owner') {
       return res.status(403).json({ error: 'Only the owner can choose who sees this timetable.' });
+    }
+
+    const { status } = req.body;
+    // Archiving hides a timetable from everyone, so it is the owner's decision, both ways.
+    if (status !== undefined && status !== req.schedule.status && [status, req.schedule.status].includes('archived')
+      && req.scheduleRole !== 'owner') {
+      return res.status(403).json({ error: 'Only the owner can archive or restore this timetable.' });
     }
 
     allowedFields.forEach((field) => {

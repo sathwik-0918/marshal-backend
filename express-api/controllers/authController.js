@@ -34,9 +34,14 @@ async function tooMany(key, max, minutes) {
 // can type any address. With ORIGIN_SECRET set (here and on Vercel) the address is believed only
 // when the request came through the website; all direct callers share one small limit.
 const digest = (v) => createHash('sha256').update(v).digest();
+let secretSeen = false; // one log line, so the setup can be checked on Render
 function visitor(req) {
   const secret = process.env.ORIGIN_SECRET;
   if (secret && !timingSafeEqual(digest(String(req.get('x-origin-secret') || '')), digest(secret))) return 'direct';
+  if (secret && !secretSeen) {
+    secretSeen = true;
+    console.log('[auth] The website secret (ORIGIN_SECRET) matches.');
+  }
   return String(req.get('x-vercel-forwarded-for') || req.ip).split(',')[0].trim();
 }
 const slow = (res) => res.status(429).json({ error: 'Too many tries. Please wait a few minutes and try again.' });
