@@ -15,9 +15,11 @@ function installMlClient() {
   const remote = !/\/\/(localhost|127\.0\.0\.1)/.test(base); // a local service never sleeps
   let lastSeen = 0;
   let waking = null;
+  let refused = 0; // when the host last turned a knock away
 
   async function ping(timeout) {
     const res = await send(health, { signal: AbortSignal.timeout(timeout) });
+    if (res.status === 429) refused = Date.now();
     if ((await res.json()).status !== 'ok') throw new Error('not ready');
     lastSeen = Date.now();
   }
@@ -34,7 +36,8 @@ function installMlClient() {
         if (Date.now() > until) {
           throw new Error('The scheduling engine is still starting. Please try again in a minute.');
         }
-        await sleep(Math.min(10000, 3000 + tries * 1000)); // asking too often gets refused
+        // Asking too often gets refused; once it has been, wait longer.
+        await sleep(Date.now() - refused < 15000 ? 15000 : Math.min(10000, 3000 + tries * 1000));
       }
     })().finally(() => { waking = null; });
     return waking;
@@ -43,6 +46,8 @@ function installMlClient() {
   // One quick look, shared by everyone asking in the same moment.
   let look = null;
   function check() {
+    // Every open page asks every few seconds; passing each on would keep us turned away.
+    if (Date.now() - refused < 15000) return Promise.resolve(false);
     look ||= ping(6000)
       .then(() => true, () => { lastSeen = 0; return false; })
       .finally(() => setTimeout(() => { look = null; }, 3000));
