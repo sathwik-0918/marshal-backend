@@ -9,7 +9,7 @@ const routes = require('./routes');
 
 const ml = require('./utils/mlClient')();
 const jobs = require('./utils/jobs');
-const { requireAuthentication } = require('./middleware/auth');
+const { clerkAuth, requireAuthentication } = require('./middleware/auth');
 
 const app = express();
 app.set('trust proxy', 1); // hosted behind a proxy, so req.ip is the visitor
@@ -23,6 +23,7 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '2mb' }));
 app.use(csrf);
+app.use(clerkAuth); // must come before anything that asks who is signed in
 app.use(jobs.track);
 
 // The website calls this to wake the server. It also starts waking the ML
