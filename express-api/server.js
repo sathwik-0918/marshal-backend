@@ -18,7 +18,16 @@ connectDB().then(() => User.syncIndexes()).catch((err) => console.error('[users]
 
 app.disable('x-powered-by');
 app.use((req, res, next) => {
-  res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Strict-Transport-Security': 'max-age=31536000',
+    // This server only sends data and files, so nothing it returns may run or be framed.
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    // Answers can hold private details, and college computers are often shared.
+    'Cache-Control': 'no-store',
+  });
   next();
 });
 // The website never compresses what it sends, so compressed bodies are refused unread.

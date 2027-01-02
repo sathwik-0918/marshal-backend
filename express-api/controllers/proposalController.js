@@ -118,7 +118,8 @@ async function decideProposal(req, res, next) {
       try {
         await doc.validate();
       } catch (validationErr) {
-        return res.status(400).json({ error: `This change isn't valid for ${doc.title}: ${validationErr.message}` });
+        console.error('[proposal]', validationErr.message);
+        return res.status(400).json({ error: `This change isn't valid for ${doc.title}, so nothing was changed.` });
       }
     }
 

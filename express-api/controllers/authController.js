@@ -34,6 +34,10 @@ async function tooMany(key, max, minutes) {
 // can type any address. With ORIGIN_SECRET set (here and on Vercel) the address is believed only
 // when the request came through the website; all direct callers share one small limit.
 const digest = (v) => createHash('sha256').update(v).digest();
+if (!process.env.ORIGIN_SECRET) {
+  console.warn('[auth] WARNING: ORIGIN_SECRET is not set, so sign-in limits can be dodged by calling this server directly. '
+    + 'Set the same value on Vercel and here.');
+}
 let secretSeen = false; // one log line, so the setup can be checked on Render
 function visitor(req) {
   const secret = process.env.ORIGIN_SECRET;

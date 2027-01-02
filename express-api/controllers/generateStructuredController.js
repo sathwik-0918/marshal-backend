@@ -17,7 +17,7 @@ async function previewStructured(req, res, next) {
       data = JSON.parse(raw);
     } catch {
       console.error(`[generate/${kind}] ML service ${mlRes.status}: ${raw.slice(0, 300)}`);
-      return res.status(502).json({ error: 'The planning service crashed. Check its terminal.' });
+      return res.status(502).json({ error: 'The planner could not finish this. Please try again in a minute.' });
     }
     if (!mlRes.ok || !data.success) return res.status(400).json({ error: data.error || 'Could not generate' });
     res.json(data);

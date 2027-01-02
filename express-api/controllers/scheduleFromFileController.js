@@ -20,7 +20,8 @@ async function previewFromFile(req, res, next) {
     try {
       parsed = parseCSV(req.file.buffer);
     } catch (parseErr) {
-      return res.status(400).json({ error: `Could not parse CSV: ${parseErr.message}` });
+      console.error('[csv]', parseErr.message);
+      return res.status(400).json({ error: 'That CSV file could not be read. Save it again as CSV and retry.' });
     }
 
     const rows = parsed.map((row, i) => validateRow(row, i + 2));
